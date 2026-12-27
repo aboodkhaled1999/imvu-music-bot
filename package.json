@@ -1,12 +1,19 @@
 {
-  "name": "imvu-music-bot",
+  "name": "imvu-smart-music-bot",
   "version": "1.0.0",
-  "description": "IMVU music and room welcome bot",
+  "description": "IMVU smart music bot with multi-source search and queue",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "check": "node --check server.js && node --check src/store.js && node --check src/search.js && node --check src/imvu-browser.js"
   },
   "dependencies": {
     "express": "^4.21.2"
+  },
+  "optionalDependencies": {
+    "playwright": "^1.55.0"
+  },
+  "engines": {
+    "node": ">=18"
   }
 }

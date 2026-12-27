@@ -1,124 +1,412 @@
 const express = require("express");
+const path = require("path");
+const crypto = require("crypto");
+const { JSONStore } = require("./src/store");
+const { MultiSourceSearch } = require("./src/search");
+const { ImvuBrowser } = require("./src/imvu-browser");
+
 const app = express();
+const PORT = process.env.PORT || 3000;
+const roomUrl = process.env.IMVU_ROOM_URL || "https://ar.imvu.com/next/chat/room-315504714-67/";
+
+app.disable("x-powered-by");
+app.use(express.json({ limit: "1mb" }));
+app.use(express.static(path.join(__dirname, "public")));
 
 app.use((req, res, next) => {
-  res.setHeader("Access-Control-Allow-Origin", "https://ar.imvu.com");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
-
+  res.setHeader("Access-Control-Allow-Origin", process.env.DASHBOARD_ORIGIN || "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Authorization,Content-Type");
   if (req.method === "OPTIONS") return res.sendStatus(204);
   next();
 });
 
-app.use(express.json());
+const store = new JSONStore(process.env.DATA_FILE || "./data/state.json");
+const search = new MultiSourceSearch(store);
+const browser = new ImvuBrowser({
+  roomUrl,
+  sessionDir: process.env.IMVU_SESSION_DIR || "./data/imvu-session",
+  headless: process.env.IMVU_HEADLESS !== "false",
+});
 
-let botState = {
+let botState = store.read("bot", {
+  running: false,
   connected: false,
+  inRoom: false,
   currentSong: null,
   queue: [],
-  isPlaying: false,
-  paused: false
-};
-
-let commands = [];
-
-app.get("/", (req, res) => {
-  res.json({ name: "IMVU Music Bot", status: "online" });
+  paused: false,
+  startedAt: null,
 });
 
-app.get("/health", (req, res) => {
-  res.json({ status: "OK", uptime: process.uptime() });
-});
+const userSearches = new Map();
+const recentlySent = new Map();
+const adminIds = new Set((process.env.IMVU_ADMIN_IDS || "").split(",").map(s => s.trim()).filter(Boolean));
 
-app.get("/bot/status", (req, res) => {
-  res.json(botState);
-});
+function saveState() {
+  botState = store.read("bot", botState);
+  store.write("bot", botState);
+}
 
-// إضافة أغنية للطابور
-app.post("/bot/queue", (req, res) => {
-  const { title, artist } = req.body;
+function record(type, entry) {
+  const logs = store.read(type, []);
+  logs.unshift({ id: crypto.randomUUID(), createdAt: new Date().toISOString(), ...entry });
+  store.write(type, logs.slice(0, type === "errors" ? 500 : 2000));
+}
 
-  if (!title) {
-    return res.status(400).json({ error: "Song title is required" });
+function roleFor(userId) {
+  return adminIds.has(String(userId)) ? "admin" : "user";
+}
+
+function normalizeText(value) {
+  return String(value || "").normalize("NFKC").trim();
+}
+
+function dedupeChat(key) {
+  const now = Date.now();
+  const last = recentlySent.get(key) || 0;
+  if (now - last < 3000) return false;
+  recentlySent.set(key, now);
+  return true;
+}
+
+async function reply(text, roomText) {
+  // Browser sending is the only authorized delivery route.
+  if (browser.ready) await browser.sendChat(roomText || text);
+  record("chatReplies", { text });
+}
+
+function parseLimit(text, fallback = 10) {
+  const match = text.match(/(?:--limit|-n)\s+(\d+)/i);
+  return Math.max(1, Math.min(50, match ? Number(match[1]) : fallback));
+}
+
+function searchSourceFromText(text) {
+  const match = text.match(/(?:--source|--مصدر)\s+([^\s]+)/i);
+  return match ? match[1] : null;
+}
+
+function stripSearchFlags(text) {
+  return text
+    .replace(/(?:--limit|-n)\s+\d+/gi, "")
+    .replace(/(?:--source|--مصدر)\s+[^\s]+/gi, "")
+    .replace(/^(?:!بحث|!search)\s*/i, "")
+    .trim();
+}
+
+async function handleCommand({ command, user = "زائر", userId = "anonymous" }) {
+  const text = normalizeText(command);
+  if (!text) return { ok: false, message: "الأمر فارغ" };
+
+  const lower = text.toLowerCase();
+  const role = roleFor(userId);
+  record("requests", { user, userId, command: text });
+
+  if (/^(مرحبا|مرحباًا|سلام|اهلا|أهلا|hi|hello)/i.test(lower)) {
+    return replyDedup("welcome", "أهلًا وسهلًا! 🎵 أنا بوت الموسيقى، جاهز لتشغيل طلباتكم.");
   }
 
-  botState.queue.push({
-    id: Date.now().toString(),
-    title,
-    artist: artist || "Unknown"
-  });
-
-  res.json({ success: true, queue: botState.queue });
-});
-
-// استقبال أمر من IMVU
-app.post("/bot/command", (req, res) => {
-  const { command, user, userId } = req.body;
-
-  if (!command) {
-    return res.status(400).json({ error: "Command is required" });
+  if (/^(كيف أبحث|how.*search|!help|!مساعدة)$/.test(lower) || lower === "!مساعدة" || lower === "!help") {
+    return replyDedup("help", "اكتب !بحث ثم اسم الأغنية أو الفنان. اختر رقم النتيجة لإضافتها للطابور. استخدم !قائمة و!التالي و!حالة.");
   }
 
+  if (/^(!مصادر|!sources)$/.test(lower)) {
+    const sources = search.listSources();
+    return replyDedup("sources", `المصادر المتاحة: ${sources.map(s => `${s.name}${s.enabled ? "" : " (معطّل)"}`).join("، ")}`);
+  }
+
+  if (/^!مصدر\s+/i.test(lower)) {
+    if (role !== "admin") return replyDedup(`permission:${userId}`, "عذرًا، تغيير المصدر مخصص للمشرفين.");
+    const name = text.replace(/^!مصدر\s+/i, "").trim();
+    const result = search.setSource(name);
+    return replyDedup(`source:${name}`, result.enabled ? `تم تفعيل مصدر ${result.name}.` : "لم يتم العثور على هذا المصدر.");
+  }
+
+  if (/^(!نتائج|!results)(?:\s+(\d+))?/.test(lower)) {
+    const match = text.match(/(\d+)/);
+    if (!match) return replyDedup(`results:${userId}`, "استخدم !نتائج 20 لتعيين عدد النتائج.");
+    const limit = Math.max(1, Math.min(50, Number(match[1])));
+    const settings = store.read("settings", {});
+    settings.defaultResultLimit = limit;
+    store.write("settings", settings);
+    return replyDedup(`results:${userId}`, `سيتم عرض حتى ${limit} نتيجة.`);
+  }
+
+  if (/^(?:!بحث|!search)\b/i.test(text)) {
+    const limit = parseLimit(text);
+    const source = searchSourceFromText(text);
+    const query = stripSearchFlags(text);
+    if (!query) return replyDedup(`empty-search:${userId}`, "اكتب اسم الأغنية أو الفنان بعد الأمر.");
+
+    replyDedup(`searching:${userId}`, "🔎 جاري البحث في المصادر الموسيقية...");
+    const found = await search.search(query, { limit, source });
+    if (!found.length) return replyDedup(`notfound:${query}:${userId}`, "لم أجد نتائج جاهزة للبث. جرّب اسمًا أو فنّانًا آخرًا.");
+
+    userSearches.set(String(userId), {
+      expiresAt: Date.now() + 10 * 60 * 1000,
+      results: found,
+    });
+    record("searches", { user, userId, query, source, count: found.length });
+    const lines = found.slice(0, limit).map((item, i) =>
+      `${i + 1}. ${item.title} – ${item.artist || "فنان غير محدد"} – ${item.source}`
+    );
+    return replyDedup(`results:${query}:${userId}`, `🎵 وجدت ${found.length} نتيجة. اختر رقمها:\n${lines.join("\n")}`);
+  }
+
+  if (/^(?:رقم\s*)?\d+$/.test(text)) {
+    const session = userSearches.get(String(userId));
+    if (!session || session.expiresAt < Date.now()) {
+      return replyDedup(`stale:${userId}`, "انتهت صلاحية نتائج البحث. ابحث مرة أخرى.");
+    }
+    const index = Number(text.replace(/رقم\s*/i, "")) - 1;
+    const result = session.results[index];
+    if (!result) return replyDedup(`bad-index:${userId}`, "رقم غير موجود في نتائج بحثك.");
+    return enqueueResult(result, user, userId);
+  }
+
+  if (/^(!تشغيل|!تشغيل\s)/i.test(text)) {
+    const query = text.replace(/^!تشغيل\s*/i, "").trim();
+    if (!query) return replyDedup(`play-empty:${userId}`, "استخدم !تشغيل اسم الأغنية.");
+    const found = await search.search(query, { limit: 5 });
+    if (!found.length) return replyDedup(`play-notfound:${userId}`, "لم أجد أغنية قابلة للبث لهذا الطلب.");
+    return enqueueResult(found[0], user, userId);
+  }
+
+  if (/^(!قائمة|!طابور|!queue)/i.test(lower)) {
+    if (!botState.queue.length) return replyDedup("queue-empty", "قائمة الانتظار فارغة.");
+    const lines = botState.queue.map((item, i) => `${i + 1}. ${item.title} – ${item.artist || "غير محدد"} (طلبها ${item.requestedBy})`);
+    return replyDedup("queue", `قائمة الانتظار:\n${lines.join("\n")}`);
+  }
+
+  if (/^(!الأغنية|!current)/i.test(lower)) {
+    return replyDedup("current", botState.currentSong
+      ? `الأغنية الحالية: ${botState.currentSong.title} – ${botState.currentSong.artist || "غير محدد"}`
+      : "لا توجد أغنية شغّالة حاليًا.");
+  }
+
+  if (/^!إلغاء$/.test(text)) {
+    userSearches.delete(String(userId));
+    return replyDedup(`cancel:${userId}`, "تم إلغاء عملية الاختيار الأخيرة.");
+  }
+
+  if (/^(!التالي|!skip)$/i.test(lower)) {
+    if (role !== "admin") return replyDedup(`permission:${userId}`, "تخطي الأغنية مخصص للمشرفين.");
+    await skipTrack();
+    return replyDedup("skipped", "تم تخطي الأغنية.");
+  }
+
+  if (/^(!إيقاف|!stop)$/i.test(lower)) {
+    if (role !== "admin") return replyDedup(`permission:${userId}`, "الإيقاف مخصص للمشرفين.");
+    await stopTrack();
+    return replyDedup("stopped", "تم إيقاف التشغيل.");
+  }
+
+  if (/^(!استئناف|!resume)$/i.test(lower)) {
+    if (role !== "admin") return replyDedup(`permission:${userId}`, "الاستئناف مخصص للمشرفين.");
+    await resumeTrack();
+    return replyDedup("resumed", "تم استئناف التشغيل.");
+  }
+
+  if (/^(!مسح\s+القائمة|!clear)$/i.test(lower)) {
+    if (role !== "admin") return replyDedup(`permission:${userId}`, "مسح القائمة مخصص للمشرفين.");
+    botState.queue = [];
+    saveState();
+    return replyDedup("cleared", "تم مسح قائمة الانتظار.");
+  }
+
+  if (/^!حذف\s+\d+$/.test(lower)) {
+    if (role !== "admin") return replyDedup(`permission:${userId}`, "حذف أغنية مخصص للمشرفين.");
+    const index = Number(text.match(/\d+/)[0]) - 1;
+    if (!botState.queue[index]) return replyDedup(`delete-index:${userId}`, "رقم غير موجود في قائمة الانتظار.");
+    botState.queue.splice(index, 1);
+    saveState();
+    return replyDedup("deleted", "تم حذف الأغنية من القائمة.");
+  }
+
+  if (/^(!حالة|!status)/i.test(lower)) {
+    const status = browser.ready ? (botState.inRoom ? "متصل وفي الغرفة" : "متصل لكنه خارج الغرفة") : "غير متصل";
+    return replyDedup("status", `حالة البوت: ${status}. في القائمة: ${botState.queue.length} أغنية.`);
+  }
+
+  return replyDedup(`unknown:${lower}:${userId}`, "أمر غير معروف. اكتب !مساعدة لعرض الأوامر.");
+}
+
+function replyDedup(key, text) {
+  if (!dedupeChat(key)) return { ok: true, message: text, suppressed: true };
+  if (browser.ready) browser.sendChat(text).catch(error => record("errors", { source: "chat", message: error.message }));
+  record("chatReplies", { text });
+  return { ok: true, message: text };
+}
+
+async function enqueueResult(result, user, userId) {
   const item = {
-    id: Date.now().toString(),
-    command: command.trim(),
-    user: user || "Unknown",
-    userId: userId || null,
-    createdAt: new Date().toISOString()
+    id: crypto.randomUUID(),
+    title: result.title,
+    artist: result.artist,
+    source: result.source,
+    streamUrl: result.streamUrl,
+    license: result.license,
+    requestedBy: user,
+    requestedById: userId,
+    createdAt: new Date().toISOString(),
   };
+  if (!botState.currentSong && !botState.isPlaying) {
+    const success = await loadTrack(item);
+    if (!success) {
+      record("errors", { source: "enqueue", message: "فشل تشغيل الطلب", streamUrl: item.streamUrl });
+      return replyDedup(`play-failed:${item.id}`, "تعذر تشغيل الأغنية. سأحاول البحث عن نسخة أخرى.");
+    }
+  } else {
+    botState.queue.push(item);
+  }
+  saveState();
+  record("historyRequests", item);
+  const position = botState.queue.findIndex(q => q.id === item.id);
+  return replyDedup(`added:${item.id}`, position >= 0
+    ? `🎶 تم الاختيار وإضافته إلى قائمة الانتظار في الترتيب ${position + 1}.`
+    : `🎶 تم تحميل الأغنية الحالية: ${item.title} – ${item.artist || "غير محدد"}.`);
+}
 
-  commands.push(item);
-
-  res.json({ success: true, command: item });
-});
-
-// قراءة الأوامر التي تنتظر التنفيذ
-app.get("/bot/commands", (req, res) => {
-  res.json({ commands });
-});
-
-// حذف أمر بعد تنفيذه
-app.post("/bot/commands/ack", (req, res) => {
-  const { id } = req.body;
-  commands = commands.filter(item => item.id !== id);
-  res.json({ success: true });
-});
-
-// إيقاف مؤقت
-app.post("/bot/pause", (req, res) => {
-  botState.paused = true;
-  res.json({ success: true, state: botState });
-});
-
-// استكمال
-app.post("/bot/resume", (req, res) => {
+async function loadTrack(item) {
+  if (!item || !item.streamUrl) return false;
+  const valid = await search.validateStream(item.streamUrl);
+  if (!valid) return false;
+  if (browser.ready) {
+    const success = await browser.loadRadio(item.streamUrl);
+    if (!success) return false;
+  }
+  botState.currentSong = item;
+  botState.isPlaying = true;
   botState.paused = false;
-  res.json({ success: true, state: botState });
-});
+  saveState();
+  replyDedup(`now:${item.id}`, `▶️ الآن يشغّل: ${item.title} – ${item.artist || "غير محدد"} (طلبها ${item.requestedBy})`);
+  record("history", item);
+  return true;
+}
 
-// تخطي
-app.post("/bot/skip", (req, res) => {
-  const next = botState.queue.shift() || null;
-  botState.currentSong = next;
-  botState.isPlaying = !!next;
-  botState.paused = false;
-  res.json({ success: true, state: botState });
-});
-
-// إيقاف
-app.post("/bot/stop", (req, res) => {
+async function skipTrack() {
   botState.currentSong = null;
   botState.isPlaying = false;
   botState.paused = false;
+  saveState();
+  const next = botState.queue.shift();
+  if (next) {
+    await loadTrack(next);
+  } else {
+    if (browser.ready) await browser.stopRadio();
+  }
+  saveState();
+}
+
+async function stopTrack() {
+  botState.paused = true;
+  botState.isPlaying = false;
+  if (browser.ready) await browser.pauseRadio();
+  saveState();
+}
+
+async function resumeTrack() {
+  botState.paused = false;
+  botState.isPlaying = !!botState.currentSong;
+  if (browser.ready) await browser.resumeRadio();
+  saveState();
+}
+
+app.get("/", (req, res) => res.sendFile(path.join(__dirname, "public", "dashboard.html")));
+app.get("/health", (req, res) => res.json({ status: "ok", uptime: process.uptime(), bot: botState.running }));
+app.get("/bot/status", (req, res) => res.json({ ...botState, browser: browser.status() }));
+app.get("/bot/dashboard", (req, res) => res.json({
+  bot: { ...botState, browser: browser.status() },
+  queue: botState.queue,
+  sources: search.listSources(),
+  searches: store.read("searches", []).slice(0, 100),
+  requests: store.read("requests", []).slice(0, 100),
+  history: store.read("history", []).slice(0, 100),
+  errors: store.read("errors", []).slice(0, 100),
+}));
+
+app.post("/bot/command", async (req, res) => {
+  try {
+    const result = await handleCommand(req.body);
+    res.json(result);
+  } catch (error) {
+    record("errors", { source: "command", message: error.message });
+    res.status(500).json({ ok: false, message: "حدث خطأ داخلي." });
+  }
+});
+
+app.get("/bot/queue", (req, res) => res.json({ queue: botState.queue, currentSong: botState.currentSong }));
+app.post("/bot/queue", async (req, res) => {
+  const { title, artist, streamUrl, source = "API", requestedBy = "لوحة التحكم", requestedById = "dashboard" } = req.body;
+  if (!title || !streamUrl) return res.status(400).json({ error: "title and streamUrl are required" });
+  const result = await enqueueResult({ title, artist, streamUrl, source, license: "غير محدد" }, requestedBy, requestedById);
+  res.json(result);
+});
+app.post("/bot/start", async (req, res) => {
+  try {
+    await browser.start();
+    botState.running = true;
+    botState.startedAt = botState.startedAt || new Date().toISOString();
+    botState.connected = browser.status().ready;
+    botState.inRoom = browser.status().ready;
+    saveState();
+    res.json({ success: true, state: botState });
+  } catch (error) {
+    record("errors", { source: "browser.start", message: error.message });
+    res.status(503).json({ success: false, message: error.message });
+  }
+});
+app.post("/bot/stop", async (req, res) => {
+  await browser.stop();
+  botState.running = false;
+  botState.connected = false;
+  botState.inRoom = false;
+  saveState();
   res.json({ success: true, state: botState });
 });
-
-// مسح الطابور
-app.post("/bot/clear", (req, res) => {
-  botState.queue = [];
-  res.json({ success: true });
+app.post("/bot/pause", async (req, res) => { await stopTrack(); res.json(botState); });
+app.post("/bot/resume", async (req, res) => { await resumeTrack(); res.json(botState); });
+app.post("/bot/skip", async (req, res) => { await skipTrack(); res.json(botState); });
+app.post("/bot/clear", (req, res) => { botState.queue = []; saveState(); res.json(botState); });
+app.delete("/bot/queue/:id", (req, res) => {
+  const before = botState.queue.length;
+  botState.queue = botState.queue.filter(item => item.id !== req.params.id);
+  saveState();
+  res.json({ success: botState.queue.length !== before, queue: botState.queue });
 });
 
-app.listen(process.env.PORT || 3000, "0.0.0.0", () => {
-  console.log("IMVU Music Bot API running");
+app.get("/bot/search", async (req, res) => {
+  try {
+    const query = String(req.query.q || "").trim();
+    if (!query) return res.status(400).json({ error: "q is required" });
+    const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 10));
+    const results = await search.search(query, { limit, source: req.query.source });
+    res.json({ results });
+  } catch (error) {
+    record("errors", { source: "search", message: error.message });
+    res.status(502).json({ error: "Search failed" });
+  }
+});
+
+async function watchChat() {
+  if (!browser.ready) return;
+  try {
+    const messages = await browser.readChat();
+    for (const message of messages) {
+      const id = `${message.userId || message.user}:${message.text}:${message.time || ""}`;
+      const seen = store.read("seenChat", []);
+      if (seen.includes(id)) continue;
+      seen.push(id);
+      store.write("seenChat", seen.slice(-500));
+      await handleCommand({ command: message.text, user: message.user, userId: message.userId });
+    }
+  } catch (error) {
+    record("errors", { source: "chat.watch", message: error.message });
+  }
+}
+
+setInterval(watchChat, 2500).unref();
+
+app.listen(PORT, "0.0.0.0", () => {
+  console.log(`IMVU Smart Music Bot listening on port ${PORT}`);
 });

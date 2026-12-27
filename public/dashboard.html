@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>IMVU Smart Music Bot</title>
+  <style>
+    :root { color-scheme: dark; --bg:#0d1024; --card:#171a33; --line:#30365e; --text:#f4f6ff; --muted:#aab2d6; --accent:#7c66ff; --good:#50d890; }
+    * { box-sizing:border-box }
+    body { margin:0; font-family:system-ui,-apple-system,"Segoe UI",sans-serif; background:radial-gradient(circle at top,#24295a 0,var(--bg) 42%); color:var(--text) }
+    header { display:flex; justify-content:space-between; align-items:center; padding:18px 24px; border-bottom:1px solid var(--line); background:#10132acc; backdrop-filter:blur(12px); position:sticky; top:0 }
+    h1,h2,h3,p { margin-top:0 }
+    main { max-width:1280px; margin:auto; padding:24px; display:grid; grid-template-columns:repeat(12,1fr); gap:16px }
+    .card { background:linear-gradient(145deg,#1a1e3b,var(--card)); border:1px solid var(--line); border-radius:14px; padding:16px; min-height:120px }
+    .wide { grid-column:span 8 }.side { grid-column:span 4 }.full { grid-column:1/-1 }
+    .status { display:flex; gap:12px; align-items:center; flex-wrap:wrap }
+    .pill { border:1px solid var(--line); border-radius:999px; padding:7px 10px; color:var(--muted) }
+    .ok { color:var(--good) }
+    button,input,select { border:1px solid var(--line); background:#11142c; color:var(--text); border-radius:8px; padding:9px 11px }
+    button { cursor:pointer } button.primary { background:var(--accent); border-color:var(--accent) }
+    .actions { display:flex; gap:8px; flex-wrap:wrap }
+    table { width:100%; border-collapse:collapse } th,td { text-align:right; border-bottom:1px solid var(--line); padding:9px 6px; font-size:14px }
+    th { color:var(--muted) }
+    .search { display:flex; gap:8px; margin-bottom:12px }.search input { flex:1 }
+    .muted { color:var(--muted) }.logs { max-height:300px; overflow:auto }
+    @media(max-width:800px){.wide,.side{grid-column:1/-1} header{align-items:flex-start;flex-direction:column;gap:10px}}
+  </style>
+</head>
+<body>
+  <header>
+    <div><h1 style="margin:0;font-size:20px">IMVU Smart Music Bot</h1><span class="muted" id="room"></span></div>
+    <div class="actions">
+      <button class="primary" onclick="api('/bot/start','POST')">تشغيل البوت</button>
+      <button onclick="api('/bot/pause','POST')">إيقاف مؤقت</button>
+      <button onclick="api('/bot/resume','POST')">استئناف</button>
+      <button onclick="api('/bot/skip','POST')">تخطي</button>
+      <button onclick="api('/bot/stop','POST')">إيقاف البوت</button>
+    </div>
+  </header>
+  <main>
+    <section class="card wide">
+      <h2>حالة التشغيل</h2>
+      <div class="status">
+        <span class="pill" id="connected">الاتصال: جارٍ التحميل</span>
+        <span class="pill" id="roomState">الغرفة: غير معروف</span>
+        <span class="pill" id="playing">التشغيل: غير معروف</span>
+        <span class="pill" id="queueCount">الطابور: 0</span>
+      </div>
+      <h3 style="margin-top:18px">الأغنية الحالية</h3>
+      <p id="current" class="muted">لا توجد أغنية شغّالة</p>
+    </section>
+    <section class="card side">
+      <h2>المصادر</h2>
+      <div id="sources"></div>
+    </section>
+    <section class="card wide">
+      <h2>البحث واختيار الأغنية</h2>
+      <div class="search">
+        <input id="query" placeholder="اسم الأغنية أو الفنان">
+        <select id="sourceFilter"><option value="">جميع المصادر</option></select>
+        <button class="primary" onclick="runSearch()">بحث</button>
+      </div>
+      <div class="logs"><table><thead><tr><th>#</th><th>الأغنية</th><th>الفنان</th><th>المصدر</th><th>الترخيص</th><th></th></tr></thead><tbody id="searchResults"></tbody></table></div>
+    </section>
+    <section class="card side">
+      <h2>قائمة الانتظار</h2>
+      <div class="logs"><table><thead><tr><th>#</th><th>الأغنية</th><th>طالبها</th></tr></thead><tbody id="queue"></tbody></table></div>
+    </section>
+    <section class="card wide">
+      <h2>السجل</h2>
+      <div class="logs"><table><thead><tr><th>الوقت</th><th>المستخدم</th><th>الأمر/الأغنية</th></tr></thead><tbody id="history"></tbody></table></div>
+    </section>
+    <section class="card side">
+      <h2>الأخطاء</h2>
+      <div class="logs"><table><thead><tr><th>الوقت</th><th>المصدر</th><th>الرسالة</th></tr></thead><tbody id="errors"></tbody></table></div>
+    </section>
+  </main>
+  <script>
+    let lastSearch = [];
+    async function api(path, method="GET", body) {
+      const response = await fetch(path,{method,headers:{"Content-Type":"application/json"},body:body?JSON.stringify(body):undefined});
+      const data = await response.json().catch(()=>({}));
+      await refresh();
+      return data;
+    }
+    async function refresh() {
+      const data = await fetch("/bot/dashboard").then(r=>r.json());
+      const b=data.bot;
+      document.querySelector("#connected").textContent=`الاتصال: ${b.browser?.ready?"متصل":"غير متصل"}`;
+      document.querySelector("#connected").className=`pill ${b.browser?.ready?"ok":""}`;
+      document.querySelector("#roomState").textContent=`الغرفة: ${b.inRoom?"داخل الغرفة":"خارج الغرفة"}`;
+      document.querySelector("#playing").textContent=`التشغيل: ${b.isPlaying?(b.paused?"متوقف مؤقتًا":"قيد التشغيل"):"متوقف"}`;
+      document.querySelector("#queueCount").textContent=`الطابور: ${b.queue?.length||0}`;
+      document.querySelector("#current").textContent=b.currentSong?`${b.currentSong.title} – ${b.currentSong.artist||"غير محدد"} (${b.currentSong.requestedBy||"غير معروف"})`:"لا توجد أغنية شغّالة";
+      document.querySelector("#room").textContent=b.browser?.roomUrl||"";
+      document.querySelector("#sources").innerHTML=data.sources.map(s=>`<div class="pill" style="margin:4px">${s.name}: ${s.enabled?"مفعّل":"معطّل"}${s.configured?"":" (غير مهيأ)"}</div>`).join("");
+      document.querySelector("#sourceFilter").innerHTML='<option value="">جميع المصادر</option>'+data.sources.filter(s=>s.enabled).map(s=>`<option>${s.name}</option>`).join("");
+      document.querySelector("#queue").innerHTML=(data.queue||[]).map((q,i)=>`<tr><td>${i+1}</td><td>${escapeHtml(q.title)}</td><td>${escapeHtml(q.requestedBy||"غير معروف")}</td></tr>`).join("")||'<tr><td colspan="3" class="muted">فارغة</td></tr>';
+      document.querySelector("#history").innerHTML=[...(data.requests||[]),...(data.history||[])].slice(0,60).map(x=>`<tr><td>${escapeHtml((x.createdAt||"").replace("T"," ").slice(0,19))}</td><td>${escapeHtml(x.user||x.requestedBy||"-")}</td><td>${escapeHtml(x.command||`${x.title||""} – ${x.source||""}`)}</td></tr>`).join("");
+      document.querySelector("#errors").innerHTML=(data.errors||[]).map(x=>`<tr><td>${escapeHtml((x.createdAt||"").replace("T"," ").slice(0,19))}</td><td>${escapeHtml(x.source||"-")}</td><td>${escapeHtml(x.message||"-")}</td></tr>`).join("")||'<tr><td colspan="3" class="muted">لا توجد أخطاء مسجلة</td></tr>';
+    }
+    async function runSearch(){
+      const q=document.querySelector("#query").value.trim(); if(!q)return;
+      const source=document.querySelector("#sourceFilter").value;
+      const data=await fetch(`/bot/search?q=${encodeURIComponent(q)}&limit=20${source?`&source=${encodeURIComponent(source)}`:""}`).then(r=>r.json());
+      lastSearch=data.results||[];
+      document.querySelector("#searchResults").innerHTML=lastSearch.map((r,i)=>`<tr><td>${i+1}</td><td>${escapeHtml(r.title)}</td><td>${escapeHtml(r.artist||"غير محدد")}</td><td>${escapeHtml(r.source)}</td><td>${escapeHtml(r.license||"غير محدد")}</td><td><button onclick="addResult(${i})">إضافة</button></td></tr>`).join("")||'<tr><td colspan="6" class="muted">لا توجد نتائج</td></tr>';
+    }
+    async function addResult(index){
+      const r=lastSearch[index]; if(!r)return;
+      await api("/bot/queue","POST",{title:r.title,artist:r.artist,streamUrl:r.streamUrl,source:r.source,requestedBy:"لوحة التحكم",requestedById:"dashboard"});
+    }
+    function escapeHtml(value){const el=document.createElement("span");el.textContent=String(value??"");return el.innerHTML}
+    refresh();setInterval(refresh,5000);
+  </script>
+</body>
+</html>

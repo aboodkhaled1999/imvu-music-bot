@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: imvu-smart-music-bot
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: IMVU_HEADLESS
+        value: "true"
+      - key: IMVU_SESSION_DIR
+        value: /data/imvu-session
+      - key: DATA_FILE
+        value: /data/state.json
