@@ -5,7 +5,7 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "check": "node --check server.js && node --check src/store.js && node --check src/search.js && node --check src/imvu-browser.js"
+    "check": "node --check server.js && node --check src/store.js && node --check src/search.js && node --check src/imvu-browser.js && node --check src/ai-chat.js"
   },
   "dependencies": {
     "express": "^4.21.2"

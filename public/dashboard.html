@@ -44,6 +44,7 @@
         <span class="pill" id="connected">الاتصال: جارٍ التحميل</span>
         <span class="pill" id="roomState">الغرفة: غير معروف</span>
         <span class="pill" id="playing">التشغيل: غير معروف</span>
+        <span class="pill" id="aiStatus">الذكاء: غير معروف</span>
         <span class="pill" id="queueCount">الطابور: 0</span>
       </div>
       <h3 style="margin-top:18px">الأغنية الحالية</h3>
@@ -110,6 +111,8 @@
       document.querySelector("#connected").className=`pill ${b.browser?.ready?"ok":""}`;
       document.querySelector("#roomState").textContent=`الغرفة: ${b.inRoom?"داخل الغرفة":"خارج الغرفة"}`;
       document.querySelector("#playing").textContent=`التشغيل: ${b.isPlaying?(b.paused?"متوقف مؤقتًا":"قيد التشغيل"):"متوقف"}`;
+      document.querySelector("#aiStatus").textContent=`الذكاء: ${b.ai?.enabled?"مفعّل":"متوقف"}`;
+      document.querySelector("#aiStatus").className=`pill ${b.ai?.enabled?"ok":""}`;
       document.querySelector("#queueCount").textContent=`الطابور: ${b.queue?.length||0}`;
       document.querySelector("#current").textContent=b.currentSong?`${b.currentSong.title} – ${b.currentSong.artist||"غير محدد"} (${b.currentSong.requestedBy||"غير معروف"})`:"لا توجد أغنية شغّالة";
       document.querySelector("#room").textContent=b.browser?.roomUrl||"";

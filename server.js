@@ -4,6 +4,7 @@ const crypto = require("crypto");
 const { JSONStore } = require("./src/store");
 const { MultiSourceSearch } = require("./src/search");
 const { ImvuBrowser } = require("./src/imvu-browser");
+const { AIChat } = require("./src/ai-chat");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -49,6 +50,7 @@ app.use("/bot", (req, res, next) => {
 
 const store = new JSONStore(process.env.DATA_FILE || "./data/state.json");
 const search = new MultiSourceSearch(store);
+const aiChat = new AIChat(store);
 const browser = new ImvuBrowser({
   roomUrl,
   sessionDir: process.env.IMVU_SESSION_DIR || "./data/imvu-session",
@@ -155,6 +157,16 @@ async function handleCommand({ command, user = "زائر", userId = "anonymous",
   if (/^(!مصادر|!sources)$/.test(lower)) {
     const sources = search.listSources();
     return replyDedup("sources", `المصادر المتاحة: ${sources.map(s => `${s.name}${s.enabled ? "" : " (معطّل)"}`).join("، ")}`);
+  }
+
+  if (/^(!ذكاء|!ai)(?:\s+(تشغيل|ايقاف|on|off))?$/.test(lower)) {
+    if (role !== "owner") return replyDedup(`permission:${userId}`, "إدارة وضع الذكاء مخصصة للمالك.");
+    const match = text.match(/(تشغيل|ايقاف|on|off)$/i);
+    if (match) aiChat.setEnabled(/^(تشغيل|on)$/i.test(match[1]));
+    const status = aiChat.status();
+    return replyDedup(`ai:${status.enabled}`, status.enabled
+      ? `الرد الذكي مفعّل باستخدام ${status.model}.`
+      : "الرد الذكي متوقف.");
   }
 
   if (/^!مصدر\s+/i.test(lower)) {
@@ -284,6 +296,12 @@ async function handleCommand({ command, user = "زائر", userId = "anonymous",
     return replyDedup("status", `حالة البوت: ${status}. في القائمة: ${botState.queue.length} أغنية.`);
   }
 
+  try {
+    const aiReply = await aiChat.reply({ message: text, user, userId });
+    if (aiReply) return replyDedup(`ai:${userId}:${text.slice(0, 80)}`, aiReply);
+  } catch (error) {
+    record("errors", { source: "ai.chat", message: error.message });
+  }
   return replyDedup(`unknown:${lower}:${userId}`, "أمر غير معروف. اكتب !مساعدة لعرض الأوامر.");
 }
 
@@ -418,9 +436,9 @@ async function resumeTrack() {
 
 app.get("/", (req, res) => res.sendFile(path.join(__dirname, "public", "dashboard.html")));
 app.get("/health", (req, res) => res.json({ status: "ok", uptime: process.uptime(), bot: botState.running }));
-app.get("/bot/status", (req, res) => res.json({ ...botState, browser: browser.status() }));
+app.get("/bot/status", (req, res) => res.json({ ...botState, browser: browser.status(), ai: aiChat.status() }));
 app.get("/bot/dashboard", (req, res) => res.json({
-  bot: { ...botState, browser: browser.status() },
+  bot: { ...botState, browser: browser.status(), ai: aiChat.status() },
   queue: botState.queue,
   sources: search.listSources(),
   searches: store.read("searches", []).slice(0, 100),
@@ -502,6 +520,11 @@ async function watchChat() {
   try {
     const messages = await browser.readChat();
     for (const message of messages) {
+      const ownName = process.env.BOT_NAME || "DJ Bot";
+      if (
+        String(message.user || "").toLowerCase() === ownName.toLowerCase() ||
+        String(message.userId || "") === String(process.env.IMVU_BOT_USER_ID || "")
+      ) continue;
       const id = `${message.userId || message.user}:${message.text}:${message.time || ""}`;
       if (seenChatIds.has(id)) continue;
       seenChatIds.add(id);
