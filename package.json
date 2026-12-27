@@ -1,1 +1,12 @@
-
+{
+  "name": "imvu-music-bot",
+  "version": "1.0.0",
+  "description": "IMVU music and room welcome bot",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2"
+  }
+}
