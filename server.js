@@ -5,6 +5,9 @@ const { JSONStore } = require("./src/store");
 const { MultiSourceSearch } = require("./src/search");
 const { ImvuBrowser } = require("./src/imvu-browser");
 const { AIChat } = require("./src/ai-chat");
+const { SmartMusicEngine } = require("./src/smart-music");
+const { DJSystem } = require("./src/dj-system");
+const { ConversationIntent } = require("./src/conversation");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -50,7 +53,10 @@ app.use("/bot", (req, res, next) => {
 
 const store = new JSONStore(process.env.DATA_FILE || "./data/state.json");
 const search = new MultiSourceSearch(store);
+const smartMusic = new SmartMusicEngine(search);
 const aiChat = new AIChat(store);
+const djSystem = new DJSystem(store);
+const conversation = new ConversationIntent(store);
 const browser = new ImvuBrowser({
   roomUrl,
   sessionDir: process.env.IMVU_SESSION_DIR || "./data/imvu-session",
@@ -81,6 +87,7 @@ const recentlySent = new Map();
 const seenChatIds = new Set(store.read("seenChat", []));
 const adminIds = new Set((process.env.IMVU_ADMIN_IDS || "").split(",").map(s => s.trim()).filter(Boolean));
 const ownerIds = new Set((process.env.IMVU_OWNER_IDS || "").split(",").map(s => s.trim()).filter(Boolean));
+const moderatorIds = new Set((process.env.IMVU_MODERATOR_IDS || "").split(",").map(s => s.trim()).filter(Boolean));
 let playbackOperation = Promise.resolve();
 let reconnectTimer = null;
 let chatTimer = null;
@@ -99,7 +106,9 @@ function record(type, entry) {
 
 function roleFor(userId) {
   if (ownerIds.has(String(userId))) return "owner";
-  return adminIds.has(String(userId)) ? "admin" : "user";
+  if (adminIds.has(String(userId))) return "admin";
+  if (moderatorIds.has(String(userId))) return "moderator";
+  return "user";
 }
 
 function normalizeText(value) {
@@ -146,8 +155,87 @@ async function handleCommand({ command, user = "زائر", userId = "anonymous",
   const role = roleOverride || roleFor(userId);
   record("requests", { user, userId, command: text });
 
+  if (/^!وضع(?:\s+)?(party|chill|romantic|sad|arabic|english|random|حفلة|هادئ|رومانسي|حزين|عربي|اجنبي|عشوائي)?$/i.test(lower) ||
+      /^!(mode)\s+\w+/i.test(lower)) {
+    if (!["owner", "admin", "moderator"].includes(role)) {
+      return replyDedup(`permission:${userId}`, "تغيير وضع DJ مخصص للإدارة.");
+    }
+    const mode = conversation.mode(text);
+    const match = text.match(/(?:!وضع|!mode)\s+(\S+)/i);
+    const requested = match ? match[1].toLowerCase() : mode;
+    const aliases = {
+      حفلة: "party", هادئ: "chill", رومانسي: "romantic", حزين: "sad",
+      عربي: "arabic", اجنبي: "english", عشوائي: "random",
+    };
+    const set = djSystem.setMode(aliases[requested] || requested);
+    if (!set) return replyDedup("dj-mode-invalid", "الأوضاع المتاحة: party, chill, romantic, sad, arabic, english, random.");
+    return replyDedup(`dj-mode:${set.label}`, `🎚️ تم تفعيل وضع DJ: ${set.label}.`);
+  }
+
+  if (/^(!تصويت|!vote)(?:\s+\d+)?$/i.test(lower)) {
+    if (!/^(!تصويت|!vote)\s+\d+$/.test(lower) || djSystem.status().vote) {
+      const number = text.match(/\d+/);
+      if (number) {
+        const result = djSystem.voteFor(userId, Number(number[0]));
+        return replyDedup(`vote:${userId}:${number[0]}`, result.ok ? "تم تسجيل صوتك بنجاح." : result.message);
+      }
+    }
+    return replyDedup(`vote-status:${userId}`, djSystem.status().vote
+      ? `التصويت مفتوح: ${djSystem.status().vote.options.map(o => `${o.number}. ${o.item.title}`).join(" | ")}`
+      : "لا يوجد تصويت نشط حاليًا.");
+  }
+
+  if (/^(!تصويت\s+ابدأ|!vote\s+start)$/i.test(lower)) {
+    if (!["owner", "admin", "moderator"].includes(role)) {
+      return replyDedup(`permission:${userId}`, "بدء التصويت مخصص للإدارة.");
+    }
+    const found = await smartMusic.search(djSystem.modeQuery(), { limit: 4 });
+    if (!found.length) return replyDedup("vote-empty", "تعذر جمع خيارات التصويت.");
+    djSystem.startVote({ results: found });
+    const options = djSystem.status().vote.options;
+    return replyDedup("vote-start", `🎵 اختروا الأغنية التالية:\n${options.map(o => `${o.number}. ${o.item.title} – ${o.item.artist}`).join("\n")}`);
+  }
+
+  if (/^(!فعاليات|!events)$/i.test(lower)) {
+    const events = djSystem.status().events;
+    return replyDedup("events", events.length
+      ? `الفعاليات:\n${events.map((event, i) => `${i + 1}. ${event.name}`).join("\n")}`
+      : "لا توجد فعاليات نشطة حاليًا.");
+  }
+
+  if (/^!فعالية\s+/i.test(lower)) {
+    if (!["owner", "admin", "moderator"].includes(role)) {
+      return replyDedup(`permission:${userId}`, "إدارة الفعاليات مخصصة للإدارة.");
+    }
+    const name = text.replace(/^!فعالية\s+/i, "").trim();
+    const event = djSystem.startEvent(name);
+    return replyDedup(`event:${event.id}`, `🎉 بدأت فعالية: ${event.name}`);
+  }
+
   if (/^(مرحبا|مرحباًا|سلام|اهلا|أهلا|hi|hello)/i.test(lower)) {
     return replyDedup("welcome", "أهلًا وسهلًا! 🎵 أنا بوت الموسيقى، جاهز لتشغيل طلباتكم.");
+  }
+
+  const naturalSelection = conversation.selection(text, userId);
+  if (naturalSelection) return enqueueResult(naturalSelection, user, userId);
+
+  const naturalPlay = conversation.naturalPlay(text);
+  if (naturalPlay) {
+    const found = await smartMusic.search(naturalPlay, { limit: 5 });
+    if (!found.length) return replyDedup(`natural-notfound:${userId}`, "لم أجد أغنية مطابقة، جرّب اسمًا أو فنانًا أكثر تحديدًا.");
+    conversation.rememberSearch(userId, found);
+    if (found.length === 1) return enqueueResult(found[0], user, userId);
+    const line = found.slice(0, 4).map((item, i) => `${i + 1}. ${item.title} – ${item.artist}`).join("\n");
+    return replyDedup(`natural-options:${userId}:${naturalPlay}`, `🎵 هل تقصد أحد هذه الأغاني؟\n${line}\nأرسل رقم الاختيار أو الثانية مثلاً.`);
+  }
+
+  const moodQuery = conversation.moodSearch(text);
+  if (moodQuery) {
+    const found = await smartMusic.search(moodQuery, { limit: 4 });
+    if (!found.length) return replyDedup(`mood-empty:${userId}`, "لا توجد أغاني مناسبة الآن.");
+    conversation.rememberSearch(userId, found);
+    const line = found.map((item, i) => `${i + 1}. ${item.title} – ${item.artist}`).join("\n");
+    return replyDedup(`mood-options:${userId}`, `🎧 اختر الأجواء المناسبة لك:\n${line}`);
   }
 
   if (/^(كيف أبحث|how.*search|!help|!مساعدة)$/.test(lower) || lower === "!مساعدة" || lower === "!help") {
@@ -193,13 +281,14 @@ async function handleCommand({ command, user = "زائر", userId = "anonymous",
     if (!query) return replyDedup(`empty-search:${userId}`, "اكتب اسم الأغنية أو الفنان بعد الأمر.");
 
     replyDedup(`searching:${userId}`, "🔎 جاري البحث في المصادر الموسيقية...");
-    const found = await search.search(query, { limit, source });
+    const found = await smartMusic.search(query, { limit, source });
     if (!found.length) return replyDedup(`notfound:${query}:${userId}`, "لم أجد نتائج جاهزة للبث. جرّب اسمًا أو فنّانًا آخرًا.");
 
     userSearches.set(String(userId), {
       expiresAt: Date.now() + 10 * 60 * 1000,
       results: found,
     });
+    conversation.rememberSearch(userId, found);
     record("searches", { user, userId, query, source, count: found.length });
     const lines = found.slice(0, limit).map((item, i) =>
       `${i + 1}. ${item.title} – ${item.artist || "فنان غير محدد"} – ${item.source}`
@@ -221,9 +310,59 @@ async function handleCommand({ command, user = "زائر", userId = "anonymous",
   if (/^(!تشغيل|!تشغيل\s)/i.test(text)) {
     const query = text.replace(/^!تشغيل\s*/i, "").trim();
     if (!query) return replyDedup(`play-empty:${userId}`, "استخدم !تشغيل اسم الأغنية.");
-    const found = await search.search(query, { limit: 5 });
+    const found = await smartMusic.search(query, { limit: 5 });
     if (!found.length) return replyDedup(`play-notfound:${userId}`, "لم أجد أغنية قابلة للبث لهذا الطلب.");
     return enqueueResult(found[0], user, userId);
+  }
+
+  if (/^!طلب\s+/i.test(text)) {
+    const query = text.replace(/^!طلب\s+/i, "").trim();
+    if (!query) return replyDedup("request-empty", "استخدم !طلب اسم الأغنية أو الفنان.");
+    const found = await smartMusic.search(query, { limit: 5 });
+    if (!found.length) return replyDedup("request-notfound", "تعذر العثور على أغنية مطابقة للطلب.");
+    conversation.rememberSearch(userId, found);
+    if (found.length > 1) {
+      const line = found.map((item, i) => `${i + 1}. ${item.title} – ${item.artist}`).join("\n");
+      return replyDedup(`request-options:${userId}`, `🎵 هذه النتائج، اختر رقمها:\n${line}`);
+    }
+    return enqueueResult(found[0], user, userId);
+  }
+
+  if (/^(!طلباتي|!myrequests)$/i.test(lower)) {
+    const mine = botState.queue.filter(item => String(item.requestedById) === String(userId));
+    return replyDedup(`my-requests:${userId}`, mine.length
+      ? `طلباتك:\n${mine.map((item, i) => `${i + 1}. ${item.title} – ${item.artist}`).join("\n")}`
+      : "لا توجد لديك أغاني في قائمة الانتظار.");
+  }
+
+  if (/^(!دوري|!position)$/i.test(lower)) {
+    const positions = botState.queue
+      .map((item, i) => String(item.requestedById) === String(userId) ? i + 1 : null)
+      .filter(Boolean);
+    return replyDedup(`position:${userId}`, positions.length
+      ? `أقرب طلب لك هو رقم ${positions[0]} في القائمة.`
+      : "ليس لديك طلب قائم حاليًا.");
+  }
+
+  if (/^(!إلغاء\s+طلبي|!cancel\s+my\s+request)$/i.test(lower)) {
+    const before = botState.queue.length;
+    botState.queue = botState.queue.filter(item => String(item.requestedById) !== String(userId));
+    saveState();
+    return replyDedup(`cancel-request:${userId}`, botState.queue.length === before
+      ? "لا يوجد طلب قابل للإلغاء."
+      : "تم إلغاء طلباتك من قائمة الانتظار.");
+  }
+
+  if (/^(!الأكثر\s+طلبا|!الأكثر\s+طلبًا|!top)$/i.test(lower)) {
+    const counts = new Map();
+    for (const item of store.read("history", [])) {
+      const key = `${normalizeText(item.title)}|${normalizeText(item.artist)}`;
+      counts.set(key, { title: item.title, artist: item.artist, count: (counts.get(key)?.count || 0) + 1 });
+    }
+    const top = [...counts.values()].sort((a, b) => b.count - a.count).slice(0, 10);
+    return replyDedup("top", top.length
+      ? `🏆 Top 10:\n${top.map((item, i) => `${i + 1}. ${item.title} – ${item.artist} (${item.count})`).join("\n")}`
+      : "لا توجد إحصاءات تشغيل بعد.");
   }
 
   if (/^(!قائمة|!طابور|!queue)/i.test(lower)) {
@@ -323,6 +462,14 @@ async function enqueueResult(result, user, userId) {
   if (duplicateInQueue || duplicateInCurrent) {
     return replyDedup(`duplicate:${normalizeText(result.title)}:${userId}`, "هذه الأغنية موجودة بالفعل في التشغيل أو قائمة الانتظار.");
   }
+  if (!["dashboard", "anonymous"].includes(String(userId))) {
+    const requestLimit = Math.max(1, Number(process.env.USER_REQUEST_LIMIT) || 5);
+    const activeForUser = botState.queue.filter(item => String(item.requestedById) === String(userId)).length +
+      (botState.currentSong && String(botState.currentSong.requestedById) === String(userId) ? 1 : 0);
+    if (activeForUser >= requestLimit) {
+      return replyDedup(`request-limit:${userId}`, `وصلت للحد المسموح: ${requestLimit} أغاني نشطة.`);
+    }
+  }
   const item = {
     id: crypto.randomUUID(),
     title: result.title,
@@ -334,6 +481,18 @@ async function enqueueResult(result, user, userId) {
     requestedById: userId,
     createdAt: new Date().toISOString(),
   };
+  const preferences = store.read("preferences", {});
+  const artistKey = normalizeText(item.artist).toLowerCase() || "unknown";
+  preferences.artists = preferences.artists || {};
+  preferences.artists[artistKey] = (preferences.artists[artistKey] || 0) + 1;
+  preferences.users = preferences.users || {};
+  preferences.users[String(userId)] = {
+    name: user,
+    lastRequest: item.title,
+    artist: item.artist,
+    updatedAt: item.createdAt,
+  };
+  store.write("preferences", preferences);
   if (!botState.currentSong && !botState.isPlaying) {
     const success = await loadTrack(item);
     if (!success) {
@@ -365,10 +524,24 @@ async function loadTrack(item) {
   const candidates = [item];
   if (item.title) {
     try {
-      const alternatives = await search.search(`${item.title} ${item.artist || ""}`, { limit: 8 });
+      const alternatives = await smartMusic.search(`${item.title} ${item.artist || ""}`, { limit: 8 });
       for (const alt of alternatives) {
         if (alt.streamUrl !== item.streamUrl && !candidates.some(candidate => candidate.streamUrl === alt.streamUrl)) {
           candidates.push({ ...item, ...alt, id: item.id, requestedBy: item.requestedBy, requestedById: item.requestedById });
+        }
+        for (const alternative of alt.alternativeSources || []) {
+          if (!candidates.some(candidate => candidate.streamUrl === alternative.streamUrl)) {
+            candidates.push({
+              ...item,
+              ...alt,
+              streamUrl: alternative.streamUrl,
+              source: alternative.source,
+              license: alternative.license,
+              id: item.id,
+              requestedBy: item.requestedBy,
+              requestedById: item.requestedById,
+            });
+          }
         }
       }
     } catch (error) {
@@ -436,9 +609,14 @@ async function resumeTrack() {
 
 app.get("/", (req, res) => res.sendFile(path.join(__dirname, "public", "dashboard.html")));
 app.get("/health", (req, res) => res.json({ status: "ok", uptime: process.uptime(), bot: botState.running }));
-app.get("/bot/status", (req, res) => res.json({ ...botState, browser: browser.status(), ai: aiChat.status() }));
+app.get("/bot/status", (req, res) => res.json({
+  ...botState,
+  browser: browser.status(),
+  ai: aiChat.status(),
+  dj: djSystem.status(),
+}));
 app.get("/bot/dashboard", (req, res) => res.json({
-  bot: { ...botState, browser: browser.status(), ai: aiChat.status() },
+  bot: { ...botState, browser: browser.status(), ai: aiChat.status(), dj: djSystem.status() },
   queue: botState.queue,
   sources: search.listSources(),
   searches: store.read("searches", []).slice(0, 100),
@@ -495,6 +673,51 @@ app.post("/bot/pause", async (req, res) => { await stopTrack(); res.json(botStat
 app.post("/bot/resume", async (req, res) => { await resumeTrack(); res.json(botState); });
 app.post("/bot/skip", async (req, res) => { await skipTrack(); res.json(botState); });
 app.post("/bot/clear", (req, res) => { botState.queue = []; saveState(); res.json(botState); });
+app.post("/bot/dj/mode", (req, res) => {
+  const mode = djSystem.setMode(req.body.mode);
+  res.json({ success: Boolean(mode), mode: djSystem.status() });
+});
+app.post("/bot/vote/start", async (req, res) => {
+  const found = await smartMusic.search(req.body.query || djSystem.modeQuery(), { limit: 4 });
+  if (!found.length) return res.status(404).json({ error: "No vote options found" });
+  djSystem.startVote({ title: req.body.title, results: found });
+  res.json(djSystem.status().vote);
+});
+app.post("/bot/vote/finish", async (req, res) => {
+  const winner = djSystem.finishVote();
+  if (!winner) return res.status(404).json({ error: "No active vote" });
+  const result = await enqueueResult(winner, "لوحة التصويت", "dashboard-vote");
+  res.json({ winner, result });
+});
+app.post("/bot/vote/:number", (req, res) => {
+  const result = djSystem.voteFor(req.body.userId || "dashboard", Number(req.params.number));
+  res.status(result.ok ? 200 : 400).json(result);
+});
+app.post("/bot/events", (req, res) => {
+  const name = String(req.body.name || "").trim();
+  if (!name) return res.status(400).json({ error: "name is required" });
+  const event = djSystem.startEvent(name, Number(req.body.durationMinutes) || 30);
+  res.json(event);
+});
+app.get("/bot/analytics", (req, res) => {
+  const history = store.read("history", []);
+  const requests = store.read("requests", []);
+  const songs = new Map();
+  const users = new Map();
+  for (const item of history) {
+    const key = `${normalizeText(item.title)}|${normalizeText(item.artist)}`;
+    songs.set(key, { title: item.title, artist: item.artist, plays: (songs.get(key)?.plays || 0) + 1 });
+  }
+  for (const item of requests) {
+    users.set(String(item.userId), { user: item.user, requests: (users.get(String(item.userId))?.requests || 0) + 1 });
+  }
+  res.json({
+    topSongs: [...songs.values()].sort((a, b) => b.plays - a.plays).slice(0, 10),
+    topUsers: [...users.values()].sort((a, b) => b.requests - a.requests).slice(0, 10),
+    preferences: store.read("preferences", {}),
+    dj: djSystem.status(),
+  });
+});
 app.delete("/bot/queue/:id", (req, res) => {
   const before = botState.queue.length;
   botState.queue = botState.queue.filter(item => item.id !== req.params.id);
@@ -507,7 +730,7 @@ app.get("/bot/search", async (req, res) => {
     const query = String(req.query.q || "").trim();
     if (!query) return res.status(400).json({ error: "q is required" });
     const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 10));
-    const results = await search.search(query, { limit, source: req.query.source });
+    const results = await smartMusic.search(query, { limit, source: req.query.source });
     res.json({ results });
   } catch (error) {
     record("errors", { source: "search", message: error.message });

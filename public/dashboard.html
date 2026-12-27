@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>IMVU Smart Music Bot</title>
+  <title>IMVU AI DJ – Smart Entertainment System</title>
   <style>
     :root { color-scheme: dark; --bg:#0d1024; --card:#171a33; --line:#30365e; --text:#f4f6ff; --muted:#aab2d6; --accent:#7c66ff; --good:#50d890; }
     * { box-sizing:border-box }
@@ -28,7 +28,7 @@
 </head>
 <body>
   <header>
-    <div><h1 style="margin:0;font-size:20px">IMVU Smart Music Bot</h1><span class="muted" id="room"></span></div>
+    <div><h1 style="margin:0;font-size:20px">IMVU AI DJ</h1><span class="muted" id="room"></span></div>
     <div class="actions">
       <button class="primary" onclick="api('/bot/start','POST')">تشغيل البوت</button>
       <button onclick="api('/bot/pause','POST')">إيقاف مؤقت</button>
@@ -54,6 +54,23 @@
       <h2>المصادر</h2>
       <div id="sources"></div>
     </section>
+    <section class="card side">
+      <h2>AI DJ وأنماط الغرفة</h2>
+      <div class="actions">
+        <select id="djMode">
+          <option value="party">Party</option><option value="chill">Chill</option>
+          <option value="romantic">Romantic</option><option value="sad">Sad</option>
+          <option value="arabic">Arabic</option><option value="english">English</option>
+          <option value="random">Random</option>
+        </select>
+        <button onclick="setDjMode()">تطبيق</button>
+      </div>
+      <p class="muted" id="djStatus">الوضع: غير معروف</p>
+      <div class="actions">
+        <button onclick="api('/bot/vote/start','POST',{query:'popular music',title:'صوتوا للأغنية التالية'})">بدء تصويت</button>
+        <button onclick="api('/bot/vote/finish','POST')">إنهاء التصويت</button>
+      </div>
+    </section>
     <section class="card wide">
       <h2>البحث واختيار الأغنية</h2>
       <div class="search">
@@ -74,6 +91,14 @@
     <section class="card side">
       <h2>الأخطاء</h2>
       <div class="logs"><table><thead><tr><th>الوقت</th><th>المصدر</th><th>الرسالة</th></tr></thead><tbody id="errors"></tbody></table></div>
+    </section>
+    <section class="card wide">
+      <h2>أكثر الأغاني تشغيلًا</h2>
+      <div class="logs"><table><thead><tr><th>#</th><th>الأغنية</th><th>الفنان</th><th>التشغيلات</th></tr></thead><tbody id="topSongs"></tbody></table></div>
+    </section>
+    <section class="card side">
+      <h2>أكثر المستخدمين طلبًا</h2>
+      <div class="logs"><table><thead><tr><th>#</th><th>المستخدم</th><th>الطلبات</th></tr></thead><tbody id="topUsers"></tbody></table></div>
     </section>
   </main>
   <script>
@@ -114,6 +139,8 @@
       document.querySelector("#aiStatus").textContent=`الذكاء: ${b.ai?.enabled?"مفعّل":"متوقف"}`;
       document.querySelector("#aiStatus").className=`pill ${b.ai?.enabled?"ok":""}`;
       document.querySelector("#queueCount").textContent=`الطابور: ${b.queue?.length||0}`;
+      document.querySelector("#djStatus").textContent=`الوضع: ${b.dj?.label||"Random"}`;
+      if (b.dj?.mode) document.querySelector("#djMode").value=b.dj.mode;
       document.querySelector("#current").textContent=b.currentSong?`${b.currentSong.title} – ${b.currentSong.artist||"غير محدد"} (${b.currentSong.requestedBy||"غير معروف"})`:"لا توجد أغنية شغّالة";
       document.querySelector("#room").textContent=b.browser?.roomUrl||"";
       document.querySelector("#sources").innerHTML=data.sources.map(s=>`<div class="pill" style="margin:4px">${s.name}: ${s.enabled?"مفعّل":"معطّل"}${s.configured?"":" (غير مهيأ)"}</div>`).join("");
@@ -121,6 +148,7 @@
       document.querySelector("#queue").innerHTML=(data.queue||[]).map((q,i)=>`<tr><td>${i+1}</td><td>${escapeHtml(q.title)}</td><td>${escapeHtml(q.requestedBy||"غير معروف")}</td></tr>`).join("")||'<tr><td colspan="3" class="muted">فارغة</td></tr>';
       document.querySelector("#history").innerHTML=[...(data.requests||[]),...(data.history||[])].slice(0,60).map(x=>`<tr><td>${escapeHtml((x.createdAt||"").replace("T"," ").slice(0,19))}</td><td>${escapeHtml(x.user||x.requestedBy||"-")}</td><td>${escapeHtml(x.command||`${x.title||""} – ${x.source||""}`)}</td></tr>`).join("");
       document.querySelector("#errors").innerHTML=(data.errors||[]).map(x=>`<tr><td>${escapeHtml((x.createdAt||"").replace("T"," ").slice(0,19))}</td><td>${escapeHtml(x.source||"-")}</td><td>${escapeHtml(x.message||"-")}</td></tr>`).join("")||'<tr><td colspan="3" class="muted">لا توجد أخطاء مسجلة</td></tr>';
+      refreshAnalytics();
     }
     async function runSearch(){
       const q=document.querySelector("#query").value.trim(); if(!q)return;
@@ -134,6 +162,17 @@
     async function addResult(index){
       const r=lastSearch[index]; if(!r)return;
       await api("/bot/queue","POST",{title:r.title,artist:r.artist,streamUrl:r.streamUrl,source:r.source,requestedBy:"لوحة التحكم",requestedById:"dashboard"});
+    }
+    async function setDjMode(){
+      const mode=document.querySelector("#djMode").value;
+      await api("/bot/dj/mode","POST",{mode});
+    }
+    async function refreshAnalytics(){
+      const headers={};
+      if(dashboardToken)headers.Authorization=`Bearer ${dashboardToken}`;
+      const data=await fetch("/bot/analytics",{headers}).then(r=>r.json()).catch(()=>({}));
+      document.querySelector("#topSongs").innerHTML=(data.topSongs||[]).map((item,i)=>`<tr><td>${i+1}</td><td>${escapeHtml(item.title)}</td><td>${escapeHtml(item.artist)}</td><td>${item.plays}</td></tr>`).join("")||'<tr><td colspan="4" class="muted">لا توجد بيانات بعد</td></tr>';
+      document.querySelector("#topUsers").innerHTML=(data.topUsers||[]).map((item,i)=>`<tr><td>${i+1}</td><td>${escapeHtml(item.user||"مجهول")}</td><td>${item.requests}</td></tr>`).join("")||'<tr><td colspan="3" class="muted">لا توجد بيانات بعد</td></tr>';
     }
     function escapeHtml(value){const el=document.createElement("span");el.textContent=String(value??"");return el.innerHTML}
     refresh();setInterval(refresh,5000);
