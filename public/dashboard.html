@@ -77,14 +77,34 @@
   </main>
   <script>
     let lastSearch = [];
+    let dashboardToken = sessionStorage.getItem("dashboardToken") || "";
     async function api(path, method="GET", body) {
-      const response = await fetch(path,{method,headers:{"Content-Type":"application/json"},body:body?JSON.stringify(body):undefined});
+      const headers={"Content-Type":"application/json"};
+      if (dashboardToken) headers.Authorization=`Bearer ${dashboardToken}`;
+      const response = await fetch(path,{method,headers,body:body?JSON.stringify(body):undefined});
+      if (response.status === 401) {
+        dashboardToken=window.prompt("Dashboard token") || "";
+        if (dashboardToken) sessionStorage.setItem("dashboardToken", dashboardToken);
+        if (!dashboardToken) return {};
+        return api(path,method,body);
+      }
       const data = await response.json().catch(()=>({}));
       await refresh();
       return data;
     }
     async function refresh() {
-      const data = await fetch("/bot/dashboard").then(r=>r.json());
+      const headers={};
+      if (dashboardToken) headers.Authorization=`Bearer ${dashboardToken}`;
+      const response=await fetch("/bot/dashboard",{headers});
+      if (response.status===401) {
+        dashboardToken=window.prompt("Dashboard token") || "";
+        if (dashboardToken) {
+          sessionStorage.setItem("dashboardToken",dashboardToken);
+          return refresh();
+        }
+        return;
+      }
+      const data = await response.json();
       const b=data.bot;
       document.querySelector("#connected").textContent=`الاتصال: ${b.browser?.ready?"متصل":"غير متصل"}`;
       document.querySelector("#connected").className=`pill ${b.browser?.ready?"ok":""}`;
@@ -102,7 +122,9 @@
     async function runSearch(){
       const q=document.querySelector("#query").value.trim(); if(!q)return;
       const source=document.querySelector("#sourceFilter").value;
-      const data=await fetch(`/bot/search?q=${encodeURIComponent(q)}&limit=20${source?`&source=${encodeURIComponent(source)}`:""}`).then(r=>r.json());
+      const headers={};
+      if (dashboardToken) headers.Authorization=`Bearer ${dashboardToken}`;
+      const data=await fetch(`/bot/search?q=${encodeURIComponent(q)}&limit=20${source?`&source=${encodeURIComponent(source)}`:""}`,{headers}).then(r=>r.json());
       lastSearch=data.results||[];
       document.querySelector("#searchResults").innerHTML=lastSearch.map((r,i)=>`<tr><td>${i+1}</td><td>${escapeHtml(r.title)}</td><td>${escapeHtml(r.artist||"غير محدد")}</td><td>${escapeHtml(r.source)}</td><td>${escapeHtml(r.license||"غير محدد")}</td><td><button onclick="addResult(${i})">إضافة</button></td></tr>`).join("")||'<tr><td colspan="6" class="muted">لا توجد نتائج</td></tr>';
     }

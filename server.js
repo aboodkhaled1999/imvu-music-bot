@@ -21,6 +21,32 @@ app.use((req, res, next) => {
   next();
 });
 
+const DASHBOARD_TOKEN = process.env.DASHBOARD_TOKEN || "";
+const BOT_API_TOKEN = process.env.BOT_API_TOKEN || "";
+
+function authorizedDashboard(req) {
+  if (!DASHBOARD_TOKEN) return true;
+  const authorization = req.get("authorization") || "";
+  const supplied = authorization.startsWith("Bearer ")
+    ? authorization.slice(7)
+    : req.get("x-dashboard-token") || "";
+  return supplied === DASHBOARD_TOKEN;
+}
+
+function authorizedBot(req) {
+  if (!BOT_API_TOKEN) return true;
+  return req.get("x-bot-token") === BOT_API_TOKEN;
+}
+
+app.use("/bot", (req, res, next) => {
+  if (req.path === "/dashboard" || req.path === "/status" || req.path === "/search") {
+    if (authorizedDashboard(req)) return next();
+  } else if (authorizedDashboard(req) || authorizedBot(req)) {
+    return next();
+  }
+  res.status(401).json({ error: "Unauthorized" });
+});
+
 const store = new JSONStore(process.env.DATA_FILE || "./data/state.json");
 const search = new MultiSourceSearch(store);
 const browser = new ImvuBrowser({
@@ -36,16 +62,31 @@ let botState = store.read("bot", {
   currentSong: null,
   queue: [],
   paused: false,
+  isPlaying: false,
   startedAt: null,
+  uptimeStartedAt: null,
+  reconnectCount: 0,
 });
+botState.queue = Array.isArray(botState.queue) ? botState.queue : [];
+botState.running = false;
+botState.isPlaying = false;
+botState.paused = false;
+botState.inRoom = false;
+botState.connected = false;
 
 const userSearches = new Map();
 const recentlySent = new Map();
+const seenChatIds = new Set(store.read("seenChat", []));
 const adminIds = new Set((process.env.IMVU_ADMIN_IDS || "").split(",").map(s => s.trim()).filter(Boolean));
+const ownerIds = new Set((process.env.IMVU_OWNER_IDS || "").split(",").map(s => s.trim()).filter(Boolean));
+let playbackOperation = Promise.resolve();
+let reconnectTimer = null;
+let chatTimer = null;
+let playbackTimer = null;
+let shuttingDown = false;
 
 function saveState() {
-  botState = store.read("bot", botState);
-  store.write("bot", botState);
+  return store.write("bot", botState);
 }
 
 function record(type, entry) {
@@ -55,6 +96,7 @@ function record(type, entry) {
 }
 
 function roleFor(userId) {
+  if (ownerIds.has(String(userId))) return "owner";
   return adminIds.has(String(userId)) ? "admin" : "user";
 }
 
@@ -94,12 +136,12 @@ function stripSearchFlags(text) {
     .trim();
 }
 
-async function handleCommand({ command, user = "زائر", userId = "anonymous" }) {
+async function handleCommand({ command, user = "زائر", userId = "anonymous", roleOverride = null }) {
   const text = normalizeText(command);
   if (!text) return { ok: false, message: "الأمر فارغ" };
 
   const lower = text.toLowerCase();
-  const role = roleFor(userId);
+  const role = roleOverride || roleFor(userId);
   record("requests", { user, userId, command: text });
 
   if (/^(مرحبا|مرحباًا|سلام|اهلا|أهلا|hi|hello)/i.test(lower)) {
@@ -116,7 +158,7 @@ async function handleCommand({ command, user = "زائر", userId = "anonymous" 
   }
 
   if (/^!مصدر\s+/i.test(lower)) {
-    if (role !== "admin") return replyDedup(`permission:${userId}`, "عذرًا، تغيير المصدر مخصص للمشرفين.");
+    if (role !== "owner") return replyDedup(`permission:${userId}`, "عذرًا، تغيير المصدر مخصص للمالك.");
     const name = text.replace(/^!مصدر\s+/i, "").trim();
     const result = search.setSource(name);
     return replyDedup(`source:${name}`, result.enabled ? `تم تفعيل مصدر ${result.name}.` : "لم يتم العثور على هذا المصدر.");
@@ -178,6 +220,20 @@ async function handleCommand({ command, user = "زائر", userId = "anonymous" 
     return replyDedup("queue", `قائمة الانتظار:\n${lines.join("\n")}`);
   }
 
+  if (/^(!عشوائي|!random)$/i.test(lower)) {
+    const history = store.read("history", []);
+    const candidates = history.filter(item => item.streamUrl);
+    if (!candidates.length) {
+      const found = await search.search(["music", "song", "موسيقى"][Math.floor(Math.random() * 3)], { limit: 20 });
+      if (!found.length) return replyDedup("random-empty", "تعذر العثور على أغنية عشوائية.");
+      const choice = found[Math.floor(Math.random() * found.length)];
+      return enqueueResult(choice, user, userId);
+    }
+    const available = candidates.slice(-100);
+    const choice = available[Math.floor(Math.random() * available.length)];
+    return enqueueResult(choice, user, userId);
+  }
+
   if (/^(!الأغنية|!current)/i.test(lower)) {
     return replyDedup("current", botState.currentSong
       ? `الأغنية الحالية: ${botState.currentSong.title} – ${botState.currentSong.artist || "غير محدد"}`
@@ -190,32 +246,32 @@ async function handleCommand({ command, user = "زائر", userId = "anonymous" 
   }
 
   if (/^(!التالي|!skip)$/i.test(lower)) {
-    if (role !== "admin") return replyDedup(`permission:${userId}`, "تخطي الأغنية مخصص للمشرفين.");
+    if (!["owner", "admin"].includes(role)) return replyDedup(`permission:${userId}`, "تخطي الأغنية مخصص للمشرفين.");
     await skipTrack();
     return replyDedup("skipped", "تم تخطي الأغنية.");
   }
 
   if (/^(!إيقاف|!stop)$/i.test(lower)) {
-    if (role !== "admin") return replyDedup(`permission:${userId}`, "الإيقاف مخصص للمشرفين.");
+    if (!["owner", "admin"].includes(role)) return replyDedup(`permission:${userId}`, "الإيقاف مخصص للمشرفين.");
     await stopTrack();
     return replyDedup("stopped", "تم إيقاف التشغيل.");
   }
 
   if (/^(!استئناف|!resume)$/i.test(lower)) {
-    if (role !== "admin") return replyDedup(`permission:${userId}`, "الاستئناف مخصص للمشرفين.");
+    if (!["owner", "admin"].includes(role)) return replyDedup(`permission:${userId}`, "الاستئناف مخصص للمشرفين.");
     await resumeTrack();
     return replyDedup("resumed", "تم استئناف التشغيل.");
   }
 
   if (/^(!مسح\s+القائمة|!clear)$/i.test(lower)) {
-    if (role !== "admin") return replyDedup(`permission:${userId}`, "مسح القائمة مخصص للمشرفين.");
+    if (!["owner", "admin"].includes(role)) return replyDedup(`permission:${userId}`, "مسح القائمة مخصص للمشرفين.");
     botState.queue = [];
     saveState();
     return replyDedup("cleared", "تم مسح قائمة الانتظار.");
   }
 
   if (/^!حذف\s+\d+$/.test(lower)) {
-    if (role !== "admin") return replyDedup(`permission:${userId}`, "حذف أغنية مخصص للمشرفين.");
+    if (!["owner", "admin"].includes(role)) return replyDedup(`permission:${userId}`, "حذف أغنية مخصص للمشرفين.");
     const index = Number(text.match(/\d+/)[0]) - 1;
     if (!botState.queue[index]) return replyDedup(`delete-index:${userId}`, "رقم غير موجود في قائمة الانتظار.");
     botState.queue.splice(index, 1);
@@ -239,6 +295,16 @@ function replyDedup(key, text) {
 }
 
 async function enqueueResult(result, user, userId) {
+  const duplicateInQueue = botState.queue.some(item =>
+    normalizeText(item.title).toLowerCase() === normalizeText(result.title).toLowerCase() &&
+    normalizeText(item.artist).toLowerCase() === normalizeText(result.artist).toLowerCase()
+  );
+  const duplicateInCurrent = botState.currentSong &&
+    normalizeText(botState.currentSong.title).toLowerCase() === normalizeText(result.title).toLowerCase() &&
+    normalizeText(botState.currentSong.artist).toLowerCase() === normalizeText(result.artist).toLowerCase();
+  if (duplicateInQueue || duplicateInCurrent) {
+    return replyDedup(`duplicate:${normalizeText(result.title)}:${userId}`, "هذه الأغنية موجودة بالفعل في التشغيل أو قائمة الانتظار.");
+  }
   const item = {
     id: crypto.randomUUID(),
     title: result.title,
@@ -268,16 +334,51 @@ async function enqueueResult(result, user, userId) {
 }
 
 async function loadTrack(item) {
-  if (!item || !item.streamUrl) return false;
-  const valid = await search.validateStream(item.streamUrl);
-  if (!valid) return false;
-  if (browser.ready) {
-    const success = await browser.loadRadio(item.streamUrl);
-    if (!success) return false;
+  if (!item) return false;
+  if (browser.ready && !(await browser.checkSession())) {
+    botState.connected = false;
+    botState.inRoom = false;
+    saveState();
   }
+  if (!browser.ready || !browser.inRoom) {
+    record("errors", { source: "radio.load", message: "IMVU browser is not logged in and in-room" });
+    return false;
+  }
+  const candidates = [item];
+  if (item.title) {
+    try {
+      const alternatives = await search.search(`${item.title} ${item.artist || ""}`, { limit: 8 });
+      for (const alt of alternatives) {
+        if (alt.streamUrl !== item.streamUrl && !candidates.some(candidate => candidate.streamUrl === alt.streamUrl)) {
+          candidates.push({ ...item, ...alt, id: item.id, requestedBy: item.requestedBy, requestedById: item.requestedById });
+        }
+      }
+    } catch (error) {
+      record("errors", { source: "fallback.search", message: error.message });
+    }
+  }
+
+  let loaded = null;
+  for (const candidate of candidates) {
+    if (!(await search.validateStream(candidate.streamUrl))) continue;
+    if (browser.ready) {
+      try {
+        if (!(await browser.loadRadio(candidate.streamUrl))) continue;
+      } catch (error) {
+        record("errors", { source: "radio.load", message: error.message, streamUrl: candidate.streamUrl });
+        continue;
+      }
+    }
+    loaded = candidate;
+    break;
+  }
+  if (!loaded) return false;
+  item = loaded;
   botState.currentSong = item;
   botState.isPlaying = true;
   botState.paused = false;
+  botState.currentSong.startedAt = new Date().toISOString();
+  botState.currentSong.expectedDuration = Number(item.duration) || null;
   saveState();
   replyDedup(`now:${item.id}`, `▶️ الآن يشغّل: ${item.title} – ${item.artist || "غير محدد"} (طلبها ${item.requestedBy})`);
   record("history", item);
@@ -285,6 +386,9 @@ async function loadTrack(item) {
 }
 
 async function skipTrack() {
+  if (playbackOperation && playbackOperation.then) {
+    await playbackOperation.catch(() => {});
+  }
   botState.currentSong = null;
   botState.isPlaying = false;
   botState.paused = false;
@@ -327,7 +431,8 @@ app.get("/bot/dashboard", (req, res) => res.json({
 
 app.post("/bot/command", async (req, res) => {
   try {
-    const result = await handleCommand(req.body);
+    const roleOverride = authorizedDashboard(req) && DASHBOARD_TOKEN ? "owner" : "user";
+    const result = await handleCommand({ ...req.body, roleOverride });
     res.json(result);
   } catch (error) {
     record("errors", { source: "command", message: error.message });
@@ -347,9 +452,13 @@ app.post("/bot/start", async (req, res) => {
     await browser.start();
     botState.running = true;
     botState.startedAt = botState.startedAt || new Date().toISOString();
+    botState.uptimeStartedAt = botState.uptimeStartedAt || new Date().toISOString();
     botState.connected = browser.status().ready;
-    botState.inRoom = browser.status().ready;
+    botState.inRoom = browser.status().inRoom;
     saveState();
+    if (botState.currentSong && !botState.isPlaying) {
+      await loadTrack(botState.currentSong);
+    }
     res.json({ success: true, state: botState });
   } catch (error) {
     record("errors", { source: "browser.start", message: error.message });
@@ -394,10 +503,13 @@ async function watchChat() {
     const messages = await browser.readChat();
     for (const message of messages) {
       const id = `${message.userId || message.user}:${message.text}:${message.time || ""}`;
-      const seen = store.read("seenChat", []);
-      if (seen.includes(id)) continue;
-      seen.push(id);
-      store.write("seenChat", seen.slice(-500));
+      if (seenChatIds.has(id)) continue;
+      seenChatIds.add(id);
+      if (seenChatIds.size > 500) {
+        const oldest = seenChatIds.values().next().value;
+        seenChatIds.delete(oldest);
+      }
+      store.write("seenChat", [...seenChatIds]);
       await handleCommand({ command: message.text, user: message.user, userId: message.userId });
     }
   } catch (error) {
@@ -405,7 +517,84 @@ async function watchChat() {
   }
 }
 
-setInterval(watchChat, 2500).unref();
+chatTimer = setInterval(watchChat, 2500).unref();
+
+async function advanceEndedTrack(status) {
+  if (!botState.currentSong || botState.paused || !botState.running) return;
+  const ended = status?.ended;
+  const startedAt = Date.parse(botState.currentSong.startedAt || botState.currentSong.createdAt);
+  const durationMs = botState.currentSong.expectedDuration
+    ? botState.currentSong.expectedDuration * 1000
+    : 15 * 60 * 1000;
+  const fallbackEnded = Number.isFinite(startedAt) && Date.now() - startedAt >= durationMs;
+  if (!ended && !fallbackEnded) return;
+
+  playbackOperation = playbackOperation.then(async () => {
+    // The next operation is serialized: never start a second song while one is loading.
+    const next = botState.queue.shift();
+    botState.currentSong = null;
+    botState.isPlaying = false;
+    saveState();
+    if (next) {
+      let success = await loadTrack(next);
+      while (!success && botState.queue.length) {
+        success = await loadTrack(botState.queue.shift());
+      }
+      if (!success) record("errors", { source: "queue", message: "No playable fallback remained in the queue" });
+    } else if (browser.ready) {
+      await browser.stopRadio().catch(() => {});
+    }
+  }).catch(error => record("errors", { source: "playback.monitor", message: error.message }));
+  await playbackOperation;
+}
+
+playbackTimer = setInterval(async () => {
+  if (!botState.running || !browser.ready) return;
+  try {
+    await browser.checkSession();
+    botState.connected = browser.status().ready;
+    botState.inRoom = browser.status().inRoom;
+    if (!botState.inRoom) return;
+    const status = await browser.playbackStatus();
+    await advanceEndedTrack(status);
+  } catch (error) {
+    record("errors", { source: "playback.monitor", message: error.message });
+  }
+}, 3000).unref();
+
+reconnectTimer = setInterval(async () => {
+  if (!botState.running || shuttingDown) return;
+  try {
+    if (!browser.ready || !browser.inRoom) {
+      await browser.reconnect();
+      botState.connected = browser.status().ready;
+      botState.inRoom = browser.status().inRoom;
+      botState.reconnectCount = browser.status().reconnectCount;
+      if (botState.inRoom && botState.currentSong && botState.isPlaying) {
+        await loadTrack(botState.currentSong);
+      }
+      saveState();
+    }
+  } catch (error) {
+    record("errors", { source: "browser.reconnect", message: error.message });
+  }
+}, 15000).unref();
+
+async function gracefulShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`Received ${signal}; shutting down`);
+  if (chatTimer) clearInterval(chatTimer);
+  if (playbackTimer) clearInterval(playbackTimer);
+  if (reconnectTimer) clearInterval(reconnectTimer);
+  botState.running = false;
+  await saveState();
+  await browser.stop();
+  process.exit(0);
+}
+
+process.once("SIGINT", () => gracefulShutdown("SIGINT"));
+process.once("SIGTERM", () => gracefulShutdown("SIGTERM"));
 
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`IMVU Smart Music Bot listening on port ${PORT}`);

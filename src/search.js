@@ -21,6 +21,7 @@ class MultiSourceSearch {
   constructor(store) {
     this.store = store;
     this.enabled = new Set(store.read("settings", {}).enabledSources || ["Jamendo", "Audius", "Internet Archive", "Wikimedia Commons", "ccMixter"]);
+    this.enabled.delete("Free Music Archive");
   }
 
   listSources() {
@@ -28,7 +29,9 @@ class MultiSourceSearch {
     return names.map(name => ({
       name,
       enabled: this.enabled.has(name),
-      configured: name !== "Jamendo" || Boolean(process.env.JAMENDO_CLIENT_ID),
+      configured: name !== "Jamendo"
+        ? name !== "Free Music Archive"
+        : Boolean(process.env.JAMENDO_CLIENT_ID),
     }));
   }
 
@@ -36,6 +39,10 @@ class MultiSourceSearch {
     const names = this.listSources().map(s => s.name);
     const found = names.find(s => s.toLowerCase() === name.toLowerCase());
     if (!found) return { name, enabled: false };
+    if (found === "Free Music Archive") {
+      this.enabled.delete(found);
+      return { name: found, enabled: false, reason: "No verified official API is configured" };
+    }
     if (this.enabled.has(found)) this.enabled.delete(found);
     else this.enabled.add(found);
     const settings = this.store.read("settings", {});

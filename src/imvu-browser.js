@@ -7,6 +7,9 @@ class ImvuBrowser {
     this.context = null;
     this.page = null;
     this.ready = false;
+    this.inRoom = false;
+    this.lastBrowserError = null;
+    this.reconnectCount = 0;
   }
 
   status() {
@@ -16,6 +19,8 @@ class ImvuBrowser {
       roomUrl: this.roomUrl,
       headless: this.headless,
       sessionDir: this.sessionDir,
+      inRoom: this.inRoom,
+      reconnectCount: this.reconnectCount,
     };
   }
 
@@ -43,6 +48,12 @@ class ImvuBrowser {
     });
     this.page = await this.context.newPage();
     await this.page.goto(this.roomUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
+    await this.page.waitForTimeout(3000);
+    await this.checkSession();
+    if (!this.inRoom) {
+      this.ready = false;
+      throw new Error("IMVU login or room session is not ready");
+    }
     await this.context.storageState({ path: path.resolve(this.sessionDir, "storage.json") });
     this.ready = true;
     return true;
@@ -59,6 +70,78 @@ class ImvuBrowser {
     }
     this.page = null;
     this.ready = false;
+    this.inRoom = false;
+  }
+
+  async checkSession() {
+    if (!this.page) {
+      this.ready = false;
+      this.inRoom = false;
+      return false;
+    }
+    try {
+      const url = this.page.url();
+      const title = await this.page.title();
+      const body = await this.page.locator("body").innerText({ timeout: 5000 }).catch(() => "");
+      const loginMarkers = /(log in|sign in|login|تسجيل الدخول|الدخول)/i;
+      const loggedOut = loginMarkers.test(title) || loginMarkers.test(body);
+      const targetRoom = this.roomUrl && url.startsWith(new URL(this.roomUrl).origin);
+      const inRoom = targetRoom && !loggedOut;
+      this.inRoom = inRoom;
+      this.ready = inRoom;
+      if (inRoom) await this.context.storageState({
+        path: require("path").resolve(this.sessionDir, "storage.json"),
+      }).catch(() => {});
+      return inRoom;
+    } catch (error) {
+      this.lastBrowserError = error.message;
+      this.ready = false;
+      this.inRoom = false;
+      return false;
+    }
+  }
+
+  async reconnect() {
+    this.reconnectCount += 1;
+    await this.stop();
+    return this.start();
+  }
+
+  async playbackStatus() {
+    if (!this.ready) return { ready: false, playing: false, paused: false, ended: false };
+    const statusSelector = process.env.IMVU_RADIO_STATUS_SELECTOR;
+    if (statusSelector) {
+      const locator = this.page.locator(statusSelector).first();
+      if (await locator.count()) {
+        const value = await locator.evaluate(el => ({
+          text: (el.textContent || "").trim(),
+          dataPlaying: el.getAttribute("data-playing"),
+          dataPaused: el.getAttribute("data-paused"),
+          dataEnded: el.getAttribute("data-ended"),
+        }));
+        const text = value.text.toLowerCase();
+        return {
+          ready: true,
+          playing: value.dataPlaying === "true" || /playing|تشغيل/i.test(text),
+          paused: value.dataPaused === "true" || /paused|pause|إيقاف مؤقت/i.test(text),
+          ended: value.dataEnded === "true" || /ended|finished|انتهت/i.test(text),
+        };
+      }
+    }
+    const media = await this.page.evaluate(() => {
+      const elements = [...document.querySelectorAll("audio,video")];
+      return elements.map(el => ({
+        paused: el.paused,
+        ended: el.ended,
+        readyState: el.readyState,
+        currentTime: el.currentTime,
+        duration: Number.isFinite(el.duration) ? el.duration : null,
+      })).find(item => item.readyState > 0) || null;
+    }).catch(() => null);
+    if (media) {
+      return { ready: true, playing: !media.paused && !media.ended, paused: media.paused, ended: media.ended };
+    }
+    return { ready: true, playing: this.ready && this.inRoom, paused: false, ended: false };
   }
 
   async sendChat(text) {
