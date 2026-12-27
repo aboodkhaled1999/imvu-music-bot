@@ -1,22 +1,59 @@
 const express = require("express");
-
 const app = express();
-const PORT = process.env.PORT || 3000;
 
 app.use(express.json());
 
+let botState = {
+  connected: false,
+  currentSong: null,
+  queue: [],
+  isPlaying: false
+};
+
 app.get("/", (req, res) => {
   res.json({
+    name: "IMVU Music Bot",
     status: "online",
-    bot: "IMVU Music Bot",
-    message: "Server is running successfully!"
+    version: "2.0.0"
   });
 });
 
 app.get("/health", (req, res) => {
-  res.status(200).send("OK");
+  res.json({
+    status: "OK",
+    uptime: process.uptime()
+  });
 });
 
-app.listen(PORT, "0.0.0.0", () => {
-  console.log(`Server running on port ${PORT}`);
+app.get("/bot/status", (req, res) => {
+  res.json(botState);
+});
+
+app.post("/bot/queue", (req, res) => {
+  const { title, artist } = req.body;
+
+  if (!title) {
+    return res.status(400).json({
+      error: "Song title is required"
+    });
+  }
+
+  botState.queue.push({
+    title,
+    artist: artist || "Unknown"
+  });
+
+  res.json({
+    success: true,
+    queue: botState.queue
+  });
+});
+
+app.post("/bot/clear", (req, res) => {
+  botState.queue = [];
+  res.json({ success: true });
+});
+
+app.listen(process.env.PORT || 3000, "0.0.0.0", () => {
+  console.log("IMVU Music Bot API is running");
 });
