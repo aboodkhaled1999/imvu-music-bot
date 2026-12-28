@@ -10,6 +10,7 @@ class ImvuBrowser {
     this.inRoom = false;
     this.lastBrowserError = null;
     this.reconnectCount = 0;
+    this.startPromise = null;
   }
 
   status() {
@@ -25,13 +26,23 @@ class ImvuBrowser {
   }
 
   async start() {
+    if (this.startPromise) return this.startPromise;
+    this.startPromise = this.startBrowser();
+    try {
+      return await this.startPromise;
+    } finally {
+      this.startPromise = null;
+    }
+  }
+
+  async startBrowser() {
     let playwright;
     try {
       playwright = require("playwright");
     } catch {
       throw new Error("Playwright is not installed. Run npm install.");
     }
-    if (this.context) return true;
+    if (this.context) return this.checkSession();
 
     const fs = require("fs");
     const path = require("path");
@@ -50,13 +61,18 @@ class ImvuBrowser {
     await this.page.goto(this.roomUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
     await this.page.waitForTimeout(3000);
     await this.checkSession();
-    if (!this.inRoom) {
-      this.ready = false;
-      throw new Error("IMVU login or room session is not ready");
+    if (this.inRoom) {
+      await this.context.storageState({ path: path.resolve(this.sessionDir, "storage.json") });
     }
-    await this.context.storageState({ path: path.resolve(this.sessionDir, "storage.json") });
-    this.ready = true;
-    return true;
+    return this.ready;
+  }
+
+  hasLivePage() {
+    return Boolean(
+      this.browser?.isConnected() &&
+      this.page &&
+      !this.page.isClosed()
+    );
   }
 
   async stop() {

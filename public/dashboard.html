@@ -132,7 +132,7 @@
       }
       const data = await response.json();
       const b=data.bot;
-      document.querySelector("#connected").textContent=`الاتصال: ${b.browser?.ready?"متصل":"غير متصل"}`;
+      document.querySelector("#connected").textContent=`${b.browser?.ready?"متصل":b.browser?.browser&&!b.browser?.headless?"Chromium مفتوح: سجّل الدخول":"غير متصل"}`;
       document.querySelector("#connected").className=`pill ${b.browser?.ready?"ok":""}`;
       document.querySelector("#roomState").textContent=`الغرفة: ${b.inRoom?"داخل الغرفة":"خارج الغرفة"}`;
       document.querySelector("#playing").textContent=`التشغيل: ${b.isPlaying?(b.paused?"متوقف مؤقتًا":"قيد التشغيل"):"متوقف"}`;
