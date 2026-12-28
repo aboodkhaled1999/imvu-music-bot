@@ -76,8 +76,9 @@
       <div class="search">
         <input id="query" placeholder="اسم الأغنية أو الفنان">
         <select id="sourceFilter"><option value="">جميع المصادر</option></select>
-        <button class="primary" onclick="runSearch()">بحث</button>
+        <button id="searchButton" class="primary" onclick="runSearch()">بحث</button>
       </div>
+      <div id="searchStatus" class="muted" aria-live="polite"></div>
       <div class="logs"><table><thead><tr><th>#</th><th>الأغنية</th><th>الفنان</th><th>المصدر</th><th>الترخيص</th><th></th></tr></thead><tbody id="searchResults"></tbody></table></div>
     </section>
     <section class="card side">
@@ -155,9 +156,22 @@
       const source=document.querySelector("#sourceFilter").value;
       const headers={};
       if (dashboardToken) headers.Authorization=`Bearer ${dashboardToken}`;
-      const data=await fetch(`/bot/search?q=${encodeURIComponent(q)}&limit=20${source?`&source=${encodeURIComponent(source)}`:""}`,{headers}).then(r=>r.json());
-      lastSearch=data.results||[];
-      document.querySelector("#searchResults").innerHTML=lastSearch.map((r,i)=>`<tr><td>${i+1}</td><td>${escapeHtml(r.title)}</td><td>${escapeHtml(r.artist||"غير محدد")}</td><td>${escapeHtml(r.source)}</td><td>${escapeHtml(r.license||"غير محدد")}</td><td><button onclick="addResult(${i})">إضافة</button></td></tr>`).join("")||'<tr><td colspan="6" class="muted">لا توجد نتائج</td></tr>';
+      const button=document.querySelector("#searchButton");
+      const status=document.querySelector("#searchStatus");
+      button.disabled=true;
+      status.textContent="جارٍ البحث والتحقق من روابط البث...";
+      try {
+        const response=await fetch(`/bot/search?q=${encodeURIComponent(q)}&limit=20${source?`&source=${encodeURIComponent(source)}`:""}`,{headers});
+        const data=await response.json();
+        if (!response.ok) throw new Error(data.error||"تعذر إكمال البحث");
+        lastSearch=data.results||[];
+        document.querySelector("#searchResults").innerHTML=lastSearch.map((r,i)=>`<tr><td>${i+1}</td><td>${escapeHtml(r.title)}</td><td>${escapeHtml(r.artist||"غير محدد")}</td><td>${escapeHtml(r.source)}</td><td>${escapeHtml(r.license||"غير محدد")}</td><td><button onclick="addResult(${i})">إضافة</button></td></tr>`).join("")||'<tr><td colspan="6" class="muted">لا توجد نتائج</td></tr>';
+        status.textContent=`تم العثور على ${lastSearch.length} نتيجة.`;
+      } catch(error) {
+        status.textContent=error.message;
+      } finally {
+        button.disabled=false;
+      }
     }
     async function addResult(index){
       const r=lastSearch[index]; if(!r)return;

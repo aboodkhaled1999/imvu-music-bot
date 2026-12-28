@@ -11,8 +11,8 @@ function textScore(query, title, artist) {
   return score;
 }
 
-async function fetchJson(url, options = {}) {
-  const response = await fetch(url, { ...options, signal: AbortSignal.timeout(12000) });
+async function fetchJson(url, { timeoutMs = 8000, ...options } = {}) {
+  const response = await fetch(url, { ...options, signal: AbortSignal.timeout(timeoutMs) });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   return response.json();
 }
@@ -82,32 +82,34 @@ class MultiSourceSearch {
     candidates.sort((a, b) => b.score - a.score || a.source.localeCompare(b.source));
 
     const playable = [];
-    for (const item of candidates) {
-      if (await this.validateStream(item.streamUrl)) playable.push(item);
-      if (playable.length >= limit) break;
+    const candidatesToCheck = candidates.slice(0, Math.min(candidates.length, Math.max(limit * 2, 20)));
+    const validationBatchSize = 10;
+    for (let i = 0; i < candidatesToCheck.length && playable.length < limit; i += validationBatchSize) {
+      const batch = candidatesToCheck.slice(i, i + validationBatchSize);
+      const validations = await Promise.all(batch.map(async item => ({
+        item,
+        valid: await this.validateStream(item.streamUrl),
+      })));
+      playable.push(...validations.filter(result => result.valid).map(result => result.item));
     }
-    return playable;
+    return playable.slice(0, limit);
   }
 
   async validateStream(url) {
     try {
       const parsed = new URL(url);
       if (!["http:", "https:"].includes(parsed.protocol)) return false;
-      for (const method of ["HEAD", "GET"]) {
-        const response = await fetch(url, {
-          method,
-          redirect: "follow",
-          signal: AbortSignal.timeout(8000),
-          headers: { Range: "bytes=0-1023", "User-Agent": "IMVU-Smart-Music-Bot/1.0" },
-        });
-        if (!response.ok && method === "HEAD") continue;
-        if (!response.ok) return false;
-        if (method === "GET") await response.body?.cancel();
-        const type = (response.headers.get("content-type") || "").toLowerCase();
-        const path = parsed.pathname.toLowerCase();
-        if (type.includes("audio") || /\.(mp3|ogg|wav|m4a|aac|flac)(?:$|\?)/i.test(path)) return true;
-      }
-      return false;
+      const response = await fetch(url, {
+        method: "GET",
+        redirect: "follow",
+        signal: AbortSignal.timeout(4000),
+        headers: { Range: "bytes=0-1023", "User-Agent": "IMVU-Smart-Music-Bot/1.0" },
+      });
+      if (!response.ok) return false;
+      await response.body?.cancel();
+      const type = (response.headers.get("content-type") || "").toLowerCase();
+      const path = new URL(response.url || url).pathname.toLowerCase();
+      return type.includes("audio") || /\.(mp3|ogg|wav|m4a|aac|flac)$/i.test(path);
     } catch {
       return false;
     }
@@ -141,27 +143,30 @@ class MultiSourceSearch {
     const params = new URLSearchParams({
       q: `(title:(${query}) OR creator:(${query})) AND mediatype:(audio)`,
       fl: "identifier,title,creator",
-      rows: "20",
+      rows: "12",
       output: "json",
     });
     const data = await fetchJson(`https://archive.org/advancedsearch.php?${params}`);
     const docs = data.response?.docs || [];
     const items = [];
-    for (const doc of docs) {
+    const metadata = await Promise.all(docs.map(async doc => {
       const metadataUrl = `https://archive.org/metadata/${encodeURIComponent(doc.identifier)}`;
       try {
-        const metadata = await fetchJson(metadataUrl);
-        const file = (metadata.files || []).find(f => /\.(mp3|ogg|wav|m4a|flac)$/i.test(f.name) && f.size);
-        if (file) items.push({
+        const result = await fetchJson(metadataUrl, { timeoutMs: 4500 });
+        const file = (result.files || []).find(f => /\.(mp3|ogg|wav|m4a|flac)$/i.test(f.name) && f.size);
+        if (!file) return null;
+        return {
           title: doc.title || file.name,
           artist: doc.creator || "Unknown",
           streamUrl: `https://archive.org/download/${encodeURIComponent(doc.identifier)}/${encodeURI(file.name)}`,
           source: "Internet Archive",
           license: "Archive item license",
-        });
-      } catch {}
-    }
-    return items;
+        };
+      } catch {
+        return null;
+      }
+    }));
+    return metadata.filter(Boolean);
   }
 
   async searchWikimedia(query) {
