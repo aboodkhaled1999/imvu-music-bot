@@ -40,9 +40,12 @@ class JSONStore {
     data[key] = value;
     const temp = `${this.filePath}.tmp`;
     fs.writeFileSync(temp, JSON.stringify(data, null, 2), { encoding: "utf8", mode: 0o600 });
-    const fd = fs.openSync(temp, "r");
-    fs.fsyncSync(fd);
-    fs.closeSync(fd);
+    const fd = fs.openSync(temp, "r+");
+    try {
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
     fs.renameSync(temp, this.filePath);
   }
 
