@@ -655,7 +655,13 @@ app.post("/bot/start", async (req, res) => {
     if (botState.currentSong && !botState.isPlaying) {
       await loadTrack(botState.currentSong);
     }
-    res.json({ success: true, state: botState });
+    res.json({
+      success: true,
+      message: botState.connected
+        ? "Connected to IMVU."
+        : "Chromium is open. Log in to IMVU and enter the room; the bot will connect automatically.",
+      state: botState,
+    });
   } catch (error) {
     record("errors", { source: "browser.start", message: error.message });
     res.status(503).json({ success: false, message: error.message });
@@ -808,11 +814,17 @@ playbackTimer = setInterval(async () => {
   }
 }, 3000).unref();
 
+let reconnectInProgress = false;
 reconnectTimer = setInterval(async () => {
-  if (!botState.running || shuttingDown) return;
+  if (!botState.running || shuttingDown || reconnectInProgress) return;
+  reconnectInProgress = true;
   try {
     if (!browser.ready || !browser.inRoom) {
-      await browser.reconnect();
+      if (browser.hasLivePage()) {
+        await browser.checkSession();
+      } else {
+        await browser.reconnect();
+      }
       botState.connected = browser.status().ready;
       botState.inRoom = browser.status().inRoom;
       botState.reconnectCount = browser.status().reconnectCount;
@@ -823,6 +835,8 @@ reconnectTimer = setInterval(async () => {
     }
   } catch (error) {
     record("errors", { source: "browser.reconnect", message: error.message });
+  } finally {
+    reconnectInProgress = false;
   }
 }, 15000).unref();
 
