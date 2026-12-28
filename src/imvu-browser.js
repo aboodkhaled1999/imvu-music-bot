@@ -185,7 +185,9 @@ class ImvuBrowser {
         return true;
       }
     }
-    throw new Error("IMVU chat input selector not configured or found");
+    throw new Error(
+      "IMVU chat input not found. Set IMVU_CHAT_INPUT_SELECTOR in .env to the chat field's CSS selector."
+    );
   }
 
   async readChat() {
@@ -207,7 +209,11 @@ class ImvuBrowser {
     const inputSelector = process.env.IMVU_RADIO_URL_SELECTOR;
     const loadSelector = process.env.IMVU_RADIO_LOAD_SELECTOR;
     if (!inputSelector || !loadSelector) {
-      throw new Error("IMVU radio selectors are not configured");
+      const missing = [
+        !inputSelector && "IMVU_RADIO_URL_SELECTOR",
+        !loadSelector && "IMVU_RADIO_LOAD_SELECTOR",
+      ].filter(Boolean);
+      throw new Error(`IMVU radio selectors are missing: ${missing.join(", ")}. Set them in .env.`);
     }
     await this.page.locator(inputSelector).fill(streamUrl);
     await this.page.locator(loadSelector).click();
