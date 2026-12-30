@@ -13,6 +13,10 @@ class ImvuBrowser {
     this.startPromise = null;
     this.chatMessageIds = new Set();
     this.chatInitialized = false;
+    this.outgoingChat = [];
+    this.activePageOperations = 0;
+    this.stopping = false;
+    this.stopPromise = null;
   }
 
   status() {
@@ -28,6 +32,7 @@ class ImvuBrowser {
   }
 
   async start() {
+    if (this.stopPromise) await this.stopPromise;
     if (this.startPromise) return this.startPromise;
     this.startPromise = this.startBrowser();
     try {
@@ -79,18 +84,60 @@ class ImvuBrowser {
     );
   }
 
+  async withPageOperation(operation) {
+    if (this.stopping) throw new Error("Browser is stopping");
+    const page = this.page;
+    if (!page || page.isClosed()) throw new Error("Browser page is closed");
+    this.activePageOperations += 1;
+    try {
+      if (page !== this.page || page.isClosed()) throw new Error("Browser page is closed");
+      return await operation(page);
+    } finally {
+      this.activePageOperations -= 1;
+    }
+  }
+
+  isOwnMessage(message) {
+    const ownName = String(process.env.BOT_NAME || "").trim().toLocaleLowerCase();
+    const ownUserId = String(process.env.IMVU_BOT_USER_ID || "").trim();
+    if (ownName && String(message.user || "").trim().toLocaleLowerCase() === ownName) {
+      return true;
+    }
+    if (ownUserId && String(message.userId || "").trim() === ownUserId) return true;
+
+    const now = Date.now();
+    this.outgoingChat = this.outgoingChat.filter(entry => entry.expiresAt > now);
+    const outgoingIndex = this.outgoingChat.findIndex(entry => entry.text === String(message.text || "").trim());
+    if (outgoingIndex < 0) return false;
+    this.outgoingChat.splice(outgoingIndex, 1);
+    return true;
+  }
+
   async stop() {
-    if (this.context) {
-      await this.context.close().catch(() => {});
-      this.context = null;
-    }
-    if (this.browser) {
-      await this.browser.close().catch(() => {});
-      this.browser = null;
-    }
-    this.page = null;
+    if (this.stopPromise) return this.stopPromise;
+    this.stopping = true;
     this.ready = false;
     this.inRoom = false;
+    this.stopPromise = Promise.resolve().then(async () => {
+      if (this.startPromise) await this.startPromise.catch(() => {});
+      while (this.activePageOperations > 0) {
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      if (this.context) {
+        await this.context.close().catch(() => {});
+        this.context = null;
+      }
+      if (this.browser) {
+        await this.browser.close().catch(() => {});
+        this.browser = null;
+      }
+      this.page = null;
+      this.ready = false;
+      this.inRoom = false;
+      this.stopping = false;
+      this.stopPromise = null;
+    });
+    return this.stopPromise;
   }
 
   async checkSession() {
@@ -100,19 +147,21 @@ class ImvuBrowser {
       return false;
     }
     try {
-      const url = this.page.url();
-      const title = await this.page.title();
-      const body = await this.page.locator("body").innerText({ timeout: 5000 }).catch(() => "");
-      const loginMarkers = /(log in|sign in|login|تسجيل الدخول|الدخول)/i;
-      const loggedOut = loginMarkers.test(title) || loginMarkers.test(body);
-      const targetRoom = this.roomUrl && url.startsWith(new URL(this.roomUrl).origin);
-      const inRoom = targetRoom && !loggedOut;
-      this.inRoom = inRoom;
-      this.ready = inRoom;
-      if (inRoom) await this.context.storageState({
-        path: require("path").resolve(this.sessionDir, "storage.json"),
-      }).catch(() => {});
-      return inRoom;
+      return await this.withPageOperation(async page => {
+        const url = page.url();
+        const title = await page.title();
+        const body = await page.locator("body").innerText({ timeout: 5000 }).catch(() => "");
+        const loginMarkers = /(log in|sign in|login|تسجيل الدخول|الدخول)/i;
+        const loggedOut = loginMarkers.test(title) || loginMarkers.test(body);
+        const targetRoom = this.roomUrl && url.startsWith(new URL(this.roomUrl).origin);
+        const inRoom = targetRoom && !loggedOut;
+        this.inRoom = inRoom;
+        this.ready = inRoom;
+        if (inRoom) await this.context.storageState({
+          path: require("path").resolve(this.sessionDir, "storage.json"),
+        }).catch(() => {});
+        return inRoom;
+      });
     } catch (error) {
       this.lastBrowserError = error.message;
       this.ready = false;
@@ -168,36 +217,42 @@ class ImvuBrowser {
     if (!this.ready) throw new Error("Browser is not ready");
     const selector = process.env.IMVU_CHAT_INPUT_SELECTOR || "textarea.room-mention-input";
     const sendSelector = process.env.IMVU_CHAT_SEND_SELECTOR || "button.btn-send";
-    if (selector) {
-      await this.page.locator(selector).fill(text);
-      if (sendSelector) await this.page.locator(sendSelector).click();
-      else await this.page.locator(selector).press("Enter");
-      return true;
-    }
-    const candidates = [
-      'textarea[placeholder*="رس"]',
-      'textarea[placeholder*="message"]',
-      'input[placeholder*="رس"]',
-      'input[placeholder*="message"]',
-      '[contenteditable="true"]',
-    ];
-    for (const candidate of candidates) {
-      const locator = this.page.locator(candidate).last();
-      if (await locator.count()) {
-        await locator.fill(text);
-        await locator.press("Enter");
+    return this.withPageOperation(async page => {
+      if (selector) {
+        await page.locator(selector).fill(text);
+        if (sendSelector) await page.locator(sendSelector).click();
+        else await page.locator(selector).press("Enter");
+        this.outgoingChat.push({ text: String(text).trim(), expiresAt: Date.now() + 60000 });
+        if (this.outgoingChat.length > 100) this.outgoingChat.shift();
         return true;
       }
-    }
-    throw new Error(
-      "IMVU chat input not found. Set IMVU_CHAT_INPUT_SELECTOR in .env to the chat field's CSS selector."
-    );
+      const candidates = [
+        'textarea[placeholder*="رس"]',
+        'textarea[placeholder*="message"]',
+        'input[placeholder*="رس"]',
+        'input[placeholder*="message"]',
+        '[contenteditable="true"]',
+      ];
+      for (const candidate of candidates) {
+        const locator = page.locator(candidate).last();
+        if (await locator.count()) {
+          await locator.fill(text);
+          await locator.press("Enter");
+          this.outgoingChat.push({ text: String(text).trim(), expiresAt: Date.now() + 60000 });
+          if (this.outgoingChat.length > 100) this.outgoingChat.shift();
+          return true;
+        }
+      }
+      throw new Error(
+        "IMVU chat input not found. Set IMVU_CHAT_INPUT_SELECTOR in .env to the chat field's CSS selector."
+      );
+    });
   }
 
   async readChat() {
     if (!this.ready) return [];
     const selector = process.env.IMVU_CHAT_MESSAGES_SELECTOR || ".chat-row";
-    const messages = await this.page.locator(selector).evaluateAll(elements =>
+    const messages = await this.withPageOperation(page => page.locator(selector).evaluateAll(elements =>
       elements.slice(-20).map(element => {
         const userId = element.getAttribute("data-id") || element.getAttribute("data-user-id") || "";
         return {
@@ -208,13 +263,16 @@ class ImvuBrowser {
           time: element.getAttribute("data-timestamp") || "",
         };
       }).filter(item => item.text)
-    );
+    ));
     if (!this.chatInitialized) {
       this.chatInitialized = true;
       for (const message of messages) this.chatMessageIds.add(message.id);
       return [];
     }
-    const freshMessages = messages.filter(message => !this.chatMessageIds.has(message.id));
+    const freshMessages = messages.filter(message => !this.chatMessageIds.has(message.id)).map(message => ({
+      ...message,
+      isOwn: this.isOwnMessage(message),
+    }));
     for (const message of messages) this.chatMessageIds.add(message.id);
     while (this.chatMessageIds.size > 500) {
       this.chatMessageIds.delete(this.chatMessageIds.values().next().value);
@@ -226,34 +284,42 @@ class ImvuBrowser {
     if (!this.ready) throw new Error("Browser is not ready");
     const inputSelector = process.env.IMVU_RADIO_URL_SELECTOR || "#radio-station-input";
     const loadSelector = process.env.IMVU_RADIO_LOAD_SELECTOR || 'button:has-text("LOAD")';
-    await this.page.locator(inputSelector).fill(streamUrl);
-    await this.page.locator(loadSelector).click();
-    await this.page.waitForTimeout(2500);
-    return true;
+    return this.withPageOperation(async page => {
+      await page.locator(inputSelector).fill(streamUrl);
+      await page.locator(loadSelector).click();
+      await page.waitForTimeout(2500);
+      return true;
+    });
   }
 
   async pauseRadio() {
     if (!this.ready) return false;
     const selector = process.env.IMVU_RADIO_PAUSE_SELECTOR;
     if (!selector) return false;
-    await this.page.locator(selector).click();
-    return true;
+    return this.withPageOperation(async page => {
+      await page.locator(selector).click();
+      return true;
+    });
   }
 
   async resumeRadio() {
     if (!this.ready) return false;
     const selector = process.env.IMVU_RADIO_RESUME_SELECTOR;
     if (!selector) return false;
-    await this.page.locator(selector).click();
-    return true;
+    return this.withPageOperation(async page => {
+      await page.locator(selector).click();
+      return true;
+    });
   }
 
   async stopRadio() {
     if (!this.ready) return false;
     const selector = process.env.IMVU_RADIO_STOP_SELECTOR || "button.uikit-fab:has(.uikit_stop)";
     if (!selector) return false;
-    await this.page.locator(selector).click();
-    return true;
+    return this.withPageOperation(async page => {
+      await page.locator(selector).click();
+      return true;
+    });
   }
 }
 
