@@ -9,7 +9,13 @@ const { ImvuBrowser } = require("./src/imvu-browser");
 const { AIChat } = require("./src/ai-chat");
 const { SmartMusicEngine } = require("./src/smart-music");
 const { DJSystem } = require("./src/dj-system");
-const { ConversationIntent } = require("./src/conversation");
+const {
+  ConversationIntent,
+  commandsHelpMessage,
+  isCommandsRequest,
+  isSearchCommand,
+  playQuery,
+} = require("./src/conversation");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -157,6 +163,10 @@ async function handleCommand({ command, user = "زائر", userId = "anonymous",
   const role = roleOverride || roleFor(userId);
   record("requests", { user, userId, command: text });
 
+  if (isCommandsRequest(text)) {
+    return replyDedup(`commands:${userId}`, commandsHelpMessage(role));
+  }
+
   if (/^!وضع(?:\s+)?(party|chill|romantic|sad|arabic|english|random|حفلة|هادئ|رومانسي|حزين|عربي|اجنبي|عشوائي)?$/i.test(lower) ||
       /^!(mode)\s+\w+/i.test(lower)) {
     if (!["owner", "admin", "moderator"].includes(role)) {
@@ -240,10 +250,6 @@ async function handleCommand({ command, user = "زائر", userId = "anonymous",
     return replyDedup(`mood-options:${userId}`, `🎧 اختر الأجواء المناسبة لك:\n${line}`);
   }
 
-  if (/^(كيف أبحث|how.*search|!help|!مساعدة)$/.test(lower) || lower === "!مساعدة" || lower === "!help") {
-    return replyDedup("help", "اكتب !بحث ثم اسم الأغنية أو الفنان. اختر رقم النتيجة لإضافتها للطابور. استخدم !قائمة و!التالي و!حالة.");
-  }
-
   if (/^(!مصادر|!sources)$/.test(lower)) {
     const sources = search.listSources();
     return replyDedup("sources", `المصادر المتاحة: ${sources.map(s => `${s.name}${s.enabled ? "" : " (معطّل)"}`).join("، ")}`);
@@ -276,7 +282,7 @@ async function handleCommand({ command, user = "زائر", userId = "anonymous",
     return replyDedup(`results:${userId}`, `سيتم عرض حتى ${limit} نتيجة.`);
   }
 
-  if (/^(?:!بحث|!search)\b/i.test(text)) {
+  if (isSearchCommand(text)) {
     const limit = parseLimit(text);
     const source = searchSourceFromText(text);
     const query = stripSearchFlags(text);
@@ -309,8 +315,9 @@ async function handleCommand({ command, user = "زائر", userId = "anonymous",
     return enqueueResult(result, user, userId);
   }
 
-  if (/^(!تشغيل|!تشغيل\s)/i.test(text)) {
-    const query = text.replace(/^!تشغيل\s*/i, "").trim();
+  const playRequest = playQuery(text);
+  if (playRequest !== null) {
+    const query = playRequest;
     if (!query) return replyDedup(`play-empty:${userId}`, "استخدم !تشغيل اسم الأغنية.");
     const found = await smartMusic.search(query, { limit: 5 });
     if (!found.length) return replyDedup(`play-notfound:${userId}`, "لم أجد أغنية قابلة للبث لهذا الطلب.");
