@@ -280,13 +280,24 @@ class ImvuBrowser {
     return freshMessages;
   }
 
-  async findRadioLocator(page, selector, description) {
-    const frames = page.frames?.().filter(frame => frame !== page.mainFrame?.()) || [];
-    const contexts = [page, ...frames];
-    const matches = await Promise.all(contexts.map(async context => {
+  async findRadioLocator(page, selector, description, withinContext = null) {
+    const pages = [...new Set([page, ...(this.context?.pages?.() || [])])]
+      .filter(candidate => !candidate.isClosed?.());
+    const contexts = withinContext
+      ? [{ page, context: withinContext }]
+      : pages.flatMap(candidatePage => {
+        const frames = candidatePage.frames?.() || [];
+        return [
+          { page: candidatePage, context: candidatePage },
+          ...frames
+            .filter(frame => frame !== candidatePage.mainFrame?.())
+            .map(context => ({ page: candidatePage, context })),
+        ];
+      });
+    const matches = await Promise.all(contexts.map(async ({ page: ownerPage, context }) => {
       try {
         const locator = context.locator(selector).first();
-        return await locator.count() ? { context, locator } : null;
+        return await locator.count() ? { page: ownerPage, context, locator } : null;
       } catch {
         return null;
       }
@@ -294,7 +305,7 @@ class ImvuBrowser {
     const availableMatches = matches.filter(Boolean);
     if (!availableMatches.length) {
       throw new Error(
-        `IMVU_RADIO_CONTROL_NOT_FOUND: ${description} (${selector}) is not present in the room page or its frames. Open the room's radio controls and retry.`
+        `IMVU_RADIO_CONTROL_NOT_FOUND: ${description} (${selector}) is not present in any of ${pages.length} open browser pages or their frames. Open the room's radio controls and retry.`
       );
     }
     for (const match of availableMatches) {
@@ -313,15 +324,16 @@ class ImvuBrowser {
     const inputSelector = process.env.IMVU_RADIO_URL_SELECTOR || "#radio-station-input";
     const loadSelector = process.env.IMVU_RADIO_LOAD_SELECTOR || 'button:has-text("LOAD")';
     return this.withPageOperation(async page => {
-      const { context, locator: input } = await this.findRadioLocator(
+      const { page: ownerPage, context, locator: input } = await this.findRadioLocator(
         page,
         inputSelector,
         "radio station URL field"
       );
       const { locator: loadButton } = await this.findRadioLocator(
-        context,
+        ownerPage,
         loadSelector,
-        "radio LOAD button"
+        "radio LOAD button",
+        context
       );
       await input.fill(streamUrl, { timeout: 1500 });
       await loadButton.click({ timeout: 1500 });

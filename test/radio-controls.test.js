@@ -11,6 +11,7 @@ function createBrowser(page) {
   });
   browser.ready = true;
   browser.page = page;
+  browser.context = { pages: () => [page] };
   return browser;
 }
 
@@ -38,6 +39,32 @@ test("radio controls are found in an IMVU frame and loaded without an artificial
   assert(calls.some(call => call[0] === "fill" && call[1] === "#radio-station-input"));
   assert(calls.some(call => call[0] === "click" && call[1].includes("LOAD")));
   assert.equal(calls.some(call => call[0] === "delay"), false);
+});
+
+test("radio controls are found in another open browser page", async () => {
+  const calls = [];
+  const roomPage = {
+    isClosed: () => false,
+    frames: () => [],
+    locator: () => ({ first() { return this; }, count: async () => 0 }),
+  };
+  const radioPage = {
+    isClosed: () => false,
+    frames: () => [],
+    locator: selector => ({
+      first() { return this; },
+      count: async () => selector === "#radio-station-input" || selector.includes("LOAD") ? 1 : 0,
+      waitFor: async () => {},
+      fill: async value => calls.push(["fill", selector, value]),
+      click: async () => calls.push(["click", selector]),
+    }),
+  };
+  const browser = createBrowser(roomPage);
+  browser.context.pages = () => [roomPage, radioPage];
+
+  await browser.loadRadio("https://audio.test/song.mp3");
+  assert(calls.some(call => call[0] === "fill" && call[1] === "#radio-station-input"));
+  assert(calls.some(call => call[0] === "click" && call[1].includes("LOAD")));
 });
 
 test("missing radio controls fail quickly with actionable diagnostics", async () => {
