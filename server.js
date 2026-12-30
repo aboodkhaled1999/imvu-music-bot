@@ -312,6 +312,7 @@ async function handleCommand({ command, user = "زائر", userId = "anonymous",
     const index = Number(text.replace(/رقم\s*/i, "")) - 1;
     const result = session.results[index];
     if (!result) return replyDedup(`bad-index:${userId}`, "رقم غير موجود في نتائج بحثك.");
+    replyDedup(`selecting:${userId}:${result.id}`, `تم اختيار ${result.title}، أجرب تشغيلها الآن...`);
     return enqueueResult(result, user, userId);
   }
 
@@ -506,7 +507,10 @@ async function enqueueResult(result, user, userId) {
     const success = await loadTrack(item);
     if (!success) {
       record("errors", { source: "enqueue", message: "فشل تشغيل الطلب", streamUrl: item.streamUrl });
-      return replyDedup(`play-failed:${item.id}`, "تعذر تشغيل الأغنية. سأحاول البحث عن نسخة أخرى.");
+      return replyDedup(
+        `play-failed:${item.id}`,
+        "تعذر تشغيل الأغنية. تأكد من فتح لوحة الراديو وظهور حقل رابط المحطة وزر LOAD."
+      );
     }
   } else {
     botState.queue.push(item);
@@ -521,7 +525,9 @@ async function enqueueResult(result, user, userId) {
 
 async function loadTrack(item) {
   if (!item) return false;
-  if (browser.ready && !(await browser.checkSession())) {
+  if (browser.ready && !browser.hasLivePage()) {
+    browser.ready = false;
+    browser.inRoom = false;
     botState.connected = false;
     botState.inRoom = false;
     saveState();
@@ -531,7 +537,25 @@ async function loadTrack(item) {
     return false;
   }
   const candidates = [item];
-  if (item.title) {
+  let loaded = null;
+  let radioLoadError = null;
+  const tryCandidate = async candidate => {
+    if (!candidate.streamValidated && !(await search.validateStream(candidate.streamUrl))) return false;
+    if (browser.ready) {
+      try {
+        if (!(await browser.loadRadio(candidate.streamUrl))) return false;
+      } catch (error) {
+        record("errors", { source: "radio.load", message: error.message, streamUrl: candidate.streamUrl });
+        radioLoadError = error;
+        return false;
+      }
+    }
+    loaded = candidate;
+    return true;
+  };
+
+  const directLoaded = await tryCandidate(item);
+  if (!directLoaded && !radioLoadError && item.title) {
     try {
       const alternatives = await smartMusic.search(`${item.title} ${item.artist || ""}`, { limit: 8 });
       for (const alt of alternatives) {
@@ -546,6 +570,7 @@ async function loadTrack(item) {
               streamUrl: alternative.streamUrl,
               source: alternative.source,
               license: alternative.license,
+              streamValidated: alternative.streamValidated,
               id: item.id,
               requestedBy: item.requestedBy,
               requestedById: item.requestedById,
@@ -553,27 +578,17 @@ async function loadTrack(item) {
           }
         }
       }
+      for (const candidate of candidates.slice(1)) {
+        if (await tryCandidate(candidate)) break;
+        if (radioLoadError) break;
+      }
     } catch (error) {
       record("errors", { source: "fallback.search", message: error.message });
     }
   }
-
-  let loaded = null;
-  for (const candidate of candidates) {
-    if (!(await search.validateStream(candidate.streamUrl))) continue;
-    if (browser.ready) {
-      try {
-        if (!(await browser.loadRadio(candidate.streamUrl))) continue;
-      } catch (error) {
-        record("errors", { source: "radio.load", message: error.message, streamUrl: candidate.streamUrl });
-        continue;
-      }
-    }
-    loaded = candidate;
-    break;
-  }
   if (!loaded) return false;
   item = loaded;
+  item.streamValidated = true;
   botState.currentSong = item;
   botState.isPlaying = true;
   botState.paused = false;

@@ -90,7 +90,9 @@ class MultiSourceSearch {
         item,
         valid: await this.validateStream(item.streamUrl),
       })));
-      playable.push(...validations.filter(result => result.valid).map(result => result.item));
+      playable.push(...validations
+        .filter(result => result.valid)
+        .map(result => ({ ...result.item, streamValidated: true })));
     }
     return playable.slice(0, limit);
   }
