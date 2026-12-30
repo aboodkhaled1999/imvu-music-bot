@@ -52,6 +52,7 @@ class SmartMusicEngine {
           streamUrl: item.streamUrl,
           license: item.license,
           score: item.score,
+          streamValidated: item.streamValidated,
         });
       }
     }

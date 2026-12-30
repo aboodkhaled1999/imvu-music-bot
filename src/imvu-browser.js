@@ -280,14 +280,51 @@ class ImvuBrowser {
     return freshMessages;
   }
 
+  async findRadioLocator(page, selector, description) {
+    const frames = page.frames?.().filter(frame => frame !== page.mainFrame?.()) || [];
+    const contexts = [page, ...frames];
+    const matches = await Promise.all(contexts.map(async context => {
+      try {
+        const locator = context.locator(selector).first();
+        return await locator.count() ? { context, locator } : null;
+      } catch {
+        return null;
+      }
+    }));
+    const availableMatches = matches.filter(Boolean);
+    if (!availableMatches.length) {
+      throw new Error(
+        `IMVU_RADIO_CONTROL_NOT_FOUND: ${description} (${selector}) is not present in the room page or its frames. Open the room's radio controls and retry.`
+      );
+    }
+    for (const match of availableMatches) {
+      try {
+        await match.locator.waitFor({ state: "visible", timeout: 750 });
+        return match;
+      } catch {}
+    }
+    throw new Error(
+      `IMVU_RADIO_CONTROL_NOT_VISIBLE: ${description} (${selector}) exists but is hidden. Open the room's radio controls and retry.`
+    );
+  }
+
   async loadRadio(streamUrl) {
     if (!this.ready) throw new Error("Browser is not ready");
     const inputSelector = process.env.IMVU_RADIO_URL_SELECTOR || "#radio-station-input";
     const loadSelector = process.env.IMVU_RADIO_LOAD_SELECTOR || 'button:has-text("LOAD")';
     return this.withPageOperation(async page => {
-      await page.locator(inputSelector).fill(streamUrl);
-      await page.locator(loadSelector).click();
-      await page.waitForTimeout(2500);
+      const { context, locator: input } = await this.findRadioLocator(
+        page,
+        inputSelector,
+        "radio station URL field"
+      );
+      const { locator: loadButton } = await this.findRadioLocator(
+        context,
+        loadSelector,
+        "radio LOAD button"
+      );
+      await input.fill(streamUrl, { timeout: 1500 });
+      await loadButton.click({ timeout: 1500 });
       return true;
     });
   }
