@@ -752,9 +752,11 @@ async function watchChat() {
     const messages = await browser.readChat();
     for (const message of messages) {
       const ownName = process.env.BOT_NAME || "DJ Bot";
+      const ownUserId = String(process.env.IMVU_BOT_USER_ID || "").trim();
       if (
+        message.isOwn ||
         String(message.user || "").toLowerCase() === ownName.toLowerCase() ||
-        String(message.userId || "") === String(process.env.IMVU_BOT_USER_ID || "")
+        (ownUserId && String(message.userId || "") === ownUserId)
       ) continue;
       const id = `${message.userId || message.user}:${message.text}:${message.time || ""}`;
       if (seenChatIds.has(id)) continue;
