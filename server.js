@@ -9,6 +9,7 @@ const { ImvuBrowser } = require("./src/imvu-browser");
 const { AIChat } = require("./src/ai-chat");
 const { SmartMusicEngine } = require("./src/smart-music");
 const { DJSystem } = require("./src/dj-system");
+const { botTokenMatches, tokenMatches, validateSecurityConfig } = require("./src/security");
 const {
   ConversationIntent,
   commandsHelpMessage,
@@ -20,21 +21,40 @@ const {
 const app = express();
 const PORT = process.env.PORT || 3000;
 const roomUrl = process.env.IMVU_ROOM_URL || "https://ar.imvu.com/next/chat/room-315504714-67/";
+const DASHBOARD_TOKEN = process.env.DASHBOARD_TOKEN || "";
+const BOT_API_TOKEN = process.env.BOT_API_TOKEN || "";
+const DASHBOARD_ORIGINS = (process.env.DASHBOARD_ORIGIN || "").split(",").map(origin => origin.trim()).filter(Boolean);
+
+validateSecurityConfig({
+  nodeEnv: process.env.NODE_ENV,
+  dashboardToken: DASHBOARD_TOKEN,
+  dashboardOrigin: DASHBOARD_ORIGINS,
+});
 
 app.disable("x-powered-by");
-app.use(express.json({ limit: "1mb" }));
+app.use(express.json({ limit: "64kb" }));
 app.use(express.static(path.join(__dirname, "public")));
 
 app.use((req, res, next) => {
-  res.setHeader("Access-Control-Allow-Origin", process.env.DASHBOARD_ORIGIN || "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Authorization,Content-Type");
-  if (req.method === "OPTIONS") return res.sendStatus(204);
+  const origin = req.get("origin");
+  const allowedOrigin = DASHBOARD_ORIGINS.includes(origin);
+  if (origin && allowedOrigin) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+  }
+  if (req.method === "OPTIONS") {
+    if (origin && !allowedOrigin) return res.sendStatus(403);
+    res.setHeader("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Authorization,Content-Type,X-Dashboard-Token,X-Bot-Token");
+    return res.sendStatus(204);
+  }
   next();
 });
 
-const DASHBOARD_TOKEN = process.env.DASHBOARD_TOKEN || "";
-const BOT_API_TOKEN = process.env.BOT_API_TOKEN || "";
+app.use("/bot", (_req, res, next) => {
+  res.setHeader("Cache-Control", "no-store");
+  next();
+});
 
 function authorizedDashboard(req) {
   if (!DASHBOARD_TOKEN) return true;
@@ -42,12 +62,15 @@ function authorizedDashboard(req) {
   const supplied = authorization.startsWith("Bearer ")
     ? authorization.slice(7)
     : req.get("x-dashboard-token") || "";
-  return supplied === DASHBOARD_TOKEN;
+  return tokenMatches(supplied, DASHBOARD_TOKEN);
 }
 
 function authorizedBot(req) {
-  if (!BOT_API_TOKEN) return true;
-  return req.get("x-bot-token") === BOT_API_TOKEN;
+  return botTokenMatches(req.get("x-bot-token") || "", BOT_API_TOKEN);
+}
+
+function asyncRoute(handler) {
+  return (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
 }
 
 app.use("/bot", (req, res, next) => {
@@ -649,7 +672,7 @@ app.get("/bot/dashboard", (req, res) => res.json({
   errors: store.read("errors", []).slice(0, 100),
 }));
 
-app.post("/bot/command", async (req, res) => {
+app.post("/bot/command", asyncRoute(async (req, res) => {
   try {
     const roleOverride = authorizedDashboard(req) && DASHBOARD_TOKEN ? "owner" : "user";
     const result = await handleCommand({ ...req.body, roleOverride });
@@ -658,16 +681,16 @@ app.post("/bot/command", async (req, res) => {
     record("errors", { source: "command", message: error.message });
     res.status(500).json({ ok: false, message: "حدث خطأ داخلي." });
   }
-});
+}));
 
 app.get("/bot/queue", (req, res) => res.json({ queue: botState.queue, currentSong: botState.currentSong }));
-app.post("/bot/queue", async (req, res) => {
+app.post("/bot/queue", asyncRoute(async (req, res) => {
   const { title, artist, streamUrl, source = "API", requestedBy = "لوحة التحكم", requestedById = "dashboard" } = req.body;
   if (!title || !streamUrl) return res.status(400).json({ error: "title and streamUrl are required" });
   const result = await enqueueResult({ title, artist, streamUrl, source, license: "غير محدد" }, requestedBy, requestedById);
   res.json(result);
-});
-app.post("/bot/start", async (req, res) => {
+}));
+app.post("/bot/start", asyncRoute(async (req, res) => {
   try {
     await browser.start();
     botState.running = true;
@@ -690,35 +713,35 @@ app.post("/bot/start", async (req, res) => {
     record("errors", { source: "browser.start", message: error.message });
     res.status(503).json({ success: false, message: error.message });
   }
-});
-app.post("/bot/stop", async (req, res) => {
+}));
+app.post("/bot/stop", asyncRoute(async (req, res) => {
   await browser.stop();
   botState.running = false;
   botState.connected = false;
   botState.inRoom = false;
   saveState();
   res.json({ success: true, state: botState });
-});
-app.post("/bot/pause", async (req, res) => { await stopTrack(); res.json(botState); });
-app.post("/bot/resume", async (req, res) => { await resumeTrack(); res.json(botState); });
-app.post("/bot/skip", async (req, res) => { await skipTrack(); res.json(botState); });
+}));
+app.post("/bot/pause", asyncRoute(async (_req, res) => { await stopTrack(); res.json(botState); }));
+app.post("/bot/resume", asyncRoute(async (_req, res) => { await resumeTrack(); res.json(botState); }));
+app.post("/bot/skip", asyncRoute(async (_req, res) => { await skipTrack(); res.json(botState); }));
 app.post("/bot/clear", (req, res) => { botState.queue = []; saveState(); res.json(botState); });
 app.post("/bot/dj/mode", (req, res) => {
   const mode = djSystem.setMode(req.body.mode);
   res.json({ success: Boolean(mode), mode: djSystem.status() });
 });
-app.post("/bot/vote/start", async (req, res) => {
+app.post("/bot/vote/start", asyncRoute(async (req, res) => {
   const found = await smartMusic.search(req.body.query || djSystem.modeQuery(), { limit: 4 });
   if (!found.length) return res.status(404).json({ error: "No vote options found" });
   djSystem.startVote({ title: req.body.title, results: found });
   res.json(djSystem.status().vote);
-});
-app.post("/bot/vote/finish", async (req, res) => {
+}));
+app.post("/bot/vote/finish", asyncRoute(async (req, res) => {
   const winner = djSystem.finishVote();
   if (!winner) return res.status(404).json({ error: "No active vote" });
   const result = await enqueueResult(winner, "لوحة التصويت", "dashboard-vote");
   res.json({ winner, result });
-});
+}));
 app.post("/bot/vote/:number", (req, res) => {
   const result = djSystem.voteFor(req.body.userId || "dashboard", Number(req.params.number));
   res.status(result.ok ? 200 : 400).json(result);
@@ -755,7 +778,7 @@ app.delete("/bot/queue/:id", (req, res) => {
   res.json({ success: botState.queue.length !== before, queue: botState.queue });
 });
 
-app.get("/bot/search", async (req, res) => {
+app.get("/bot/search", asyncRoute(async (req, res) => {
   try {
     const query = String(req.query.q || "").trim();
     if (!query) return res.status(400).json({ error: "q is required" });
@@ -766,7 +789,7 @@ app.get("/bot/search", async (req, res) => {
     record("errors", { source: "search", message: error.message });
     res.status(502).json({ error: "Search failed" });
   }
-});
+}));
 
 async function watchChat() {
   if (!browser.ready) return;
@@ -881,6 +904,13 @@ async function gracefulShutdown(signal) {
 
 process.once("SIGINT", () => gracefulShutdown("SIGINT"));
 process.once("SIGTERM", () => gracefulShutdown("SIGTERM"));
+
+app.use((error, _req, res, _next) => {
+  record("errors", { source: "http", message: error.message });
+  if (res.headersSent) return;
+  const status = error.status === 413 ? 413 : error instanceof SyntaxError ? 400 : 500;
+  res.status(status).json({ error: status === 400 ? "Invalid JSON body" : status === 413 ? "Request body too large" : "Internal server error" });
+});
 
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`IMVU Smart Music Bot listening on port ${PORT}`);

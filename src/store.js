@@ -1,5 +1,6 @@
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
 
 class JSONStore {
   constructor(filePath) {
@@ -22,12 +23,9 @@ class JSONStore {
   write(key, value) {
     // Serialize in-process writes so a rapid second update cannot overwrite
     // the object read by the first update.
-    this.writeQueue = this.writeQueue.then(() => {
-      this._write(key, value);
-    }).catch(error => {
-      throw error;
-    });
-    return this.writeQueue;
+    const write = this.writeQueue.then(() => this._write(key, value));
+    this.writeQueue = write.catch(() => {});
+    return write;
   }
 
   _write(key, value) {
@@ -38,15 +36,23 @@ class JSONStore {
       this._backup();
     }
     data[key] = value;
-    const temp = `${this.filePath}.tmp`;
-    fs.writeFileSync(temp, JSON.stringify(data, null, 2), { encoding: "utf8", mode: 0o600 });
-    const fd = fs.openSync(temp, "r+");
+    const temp = `${this.filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
     try {
-      fs.fsyncSync(fd);
+      fs.writeFileSync(temp, JSON.stringify(data, null, 2), { encoding: "utf8", mode: 0o600 });
+      const fd = fs.openSync(temp, "r+");
+      try {
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(temp, this.filePath);
     } finally {
-      fs.closeSync(fd);
+      try {
+        fs.unlinkSync(temp);
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
     }
-    fs.renameSync(temp, this.filePath);
   }
 
   _backup() {
