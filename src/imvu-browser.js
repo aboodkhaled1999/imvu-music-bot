@@ -11,6 +11,8 @@ class ImvuBrowser {
     this.lastBrowserError = null;
     this.reconnectCount = 0;
     this.startPromise = null;
+    this.chatMessageIds = new Set();
+    this.chatInitialized = false;
   }
 
   status() {
@@ -59,6 +61,8 @@ class ImvuBrowser {
     });
     this.page = await this.context.newPage();
     await this.page.goto(this.roomUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
+    this.chatMessageIds.clear();
+    this.chatInitialized = false;
     await this.page.waitForTimeout(3000);
     await this.checkSession();
     if (this.inRoom) {
@@ -162,8 +166,8 @@ class ImvuBrowser {
 
   async sendChat(text) {
     if (!this.ready) throw new Error("Browser is not ready");
-    const selector = process.env.IMVU_CHAT_INPUT_SELECTOR;
-    const sendSelector = process.env.IMVU_CHAT_SEND_SELECTOR;
+    const selector = process.env.IMVU_CHAT_INPUT_SELECTOR || "textarea.room-mention-input";
+    const sendSelector = process.env.IMVU_CHAT_SEND_SELECTOR || "button.btn-send";
     if (selector) {
       await this.page.locator(selector).fill(text);
       if (sendSelector) await this.page.locator(sendSelector).click();
@@ -192,29 +196,36 @@ class ImvuBrowser {
 
   async readChat() {
     if (!this.ready) return [];
-    const selector = process.env.IMVU_CHAT_MESSAGES_SELECTOR;
-    if (!selector) return [];
-    return this.page.locator(selector).evaluateAll(elements =>
-      elements.slice(-20).map((element, index) => ({
-        text: (element.textContent || "").trim(),
-        user: element.getAttribute("data-user") || "Unknown",
-        userId: element.getAttribute("data-user-id") || element.getAttribute("data-user") || "Unknown",
-        time: element.getAttribute("data-time") || String(index),
-      })).filter(item => item.text)
+    const selector = process.env.IMVU_CHAT_MESSAGES_SELECTOR || ".chat-row";
+    const messages = await this.page.locator(selector).evaluateAll(elements =>
+      elements.slice(-20).map(element => {
+        const userId = element.getAttribute("data-id") || element.getAttribute("data-user-id") || "";
+        return {
+          id: element.getAttribute("data-chat-entry") || `${userId}:${element.getAttribute("data-timestamp") || ""}`,
+          text: (element.querySelector(".user-text")?.textContent || "").trim(),
+          user: (element.querySelector(".display-name-text")?.textContent || "").trim() || "Unknown",
+          userId: userId.split("/").pop() || "Unknown",
+          time: element.getAttribute("data-timestamp") || "",
+        };
+      }).filter(item => item.text)
     );
+    if (!this.chatInitialized) {
+      this.chatInitialized = true;
+      for (const message of messages) this.chatMessageIds.add(message.id);
+      return [];
+    }
+    const freshMessages = messages.filter(message => !this.chatMessageIds.has(message.id));
+    for (const message of messages) this.chatMessageIds.add(message.id);
+    while (this.chatMessageIds.size > 500) {
+      this.chatMessageIds.delete(this.chatMessageIds.values().next().value);
+    }
+    return freshMessages;
   }
 
   async loadRadio(streamUrl) {
     if (!this.ready) throw new Error("Browser is not ready");
-    const inputSelector = process.env.IMVU_RADIO_URL_SELECTOR;
-    const loadSelector = process.env.IMVU_RADIO_LOAD_SELECTOR;
-    if (!inputSelector || !loadSelector) {
-      const missing = [
-        !inputSelector && "IMVU_RADIO_URL_SELECTOR",
-        !loadSelector && "IMVU_RADIO_LOAD_SELECTOR",
-      ].filter(Boolean);
-      throw new Error(`IMVU radio selectors are missing: ${missing.join(", ")}. Set them in .env.`);
-    }
+    const inputSelector = process.env.IMVU_RADIO_URL_SELECTOR || "#radio-station-input";
+    const loadSelector = process.env.IMVU_RADIO_LOAD_SELECTOR || 'button:has-text("LOAD")';
     await this.page.locator(inputSelector).fill(streamUrl);
     await this.page.locator(loadSelector).click();
     await this.page.waitForTimeout(2500);
@@ -239,7 +250,7 @@ class ImvuBrowser {
 
   async stopRadio() {
     if (!this.ready) return false;
-    const selector = process.env.IMVU_RADIO_STOP_SELECTOR;
+    const selector = process.env.IMVU_RADIO_STOP_SELECTOR || "button.uikit-fab:has(.uikit_stop)";
     if (!selector) return false;
     await this.page.locator(selector).click();
     return true;
